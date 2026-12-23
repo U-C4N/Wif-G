@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wif-G: find the part of your connection that is at fault</title>
+<meta name="description" content="Break a part of a network and see what Wif-G reports.">
+<link rel="icon" href="data:,">
+<style>
+:root {
+  color-scheme: light dark;
+  --ground: #dfe9f8; --ink: #12233d; --quiet: #45597a; --ok: #0b7f3f; --bad: #c22f2f; --link: #1455b5;
+  font-family: Bahnschrift, "DIN Alternate", "Roboto Condensed", system-ui, sans-serif;
+}
+:root[data-theme="dark"] {
+  --ground: #0c3478; --ink: #ffffff; --quiet: #b9cdef; --ok: #7fe0a6; --bad: #ffa39c; --link: #ffffff;
+}
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; min-height: 100dvh; background: var(--ground); color: var(--ink);
+  display: grid; grid-template-rows: auto 1fr; }
+header { padding: clamp(1rem, 2.4vw, 2rem) clamp(1rem, 3.4vw, 3rem) 0; display: flex; flex-wrap: wrap;
+  justify-content: space-between; gap: .4rem 2rem; font-size: 1.05rem; line-height: 1.45; }
+header p { margin: 0; max-width: 60ch; color: var(--quiet); }
+header strong { color: var(--ink); font-weight: 600; }
+header a { color: var(--link); text-underline-offset: .2em; }
+main { position: relative; min-height: 22rem; overflow: hidden; container-type: inline-size; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+#verdict { position: absolute; z-index: 1; left: 3.4cqw; top: 3cqw; max-width: min(46cqw, 44rem); }
+#verdict h1 { margin: 0; font-size: clamp(1.45rem, 3.25cqw, 3.4rem); line-height: 1.08; font-weight: 600;
+  text-wrap: balance; }
+#verdict p { margin: .55em 0 0; font-size: clamp(1rem, 1.72cqw, 1.55rem); line-height: 1.35; color: var(--quiet); }
+#verdict[data-state="ok"] h1 { color: var(--ok); }
+#verdict[data-state="bad"] h1 { color: var(--bad); }
+.part { position: absolute; z-index: 1; left: 0; top: 0; padding: .3em .55em; border: 0; border-radius: .3em; background: none;
+  color: var(--ink); font: inherit; font-size: clamp(.8rem, 1.75cqw, 1.5rem); cursor: pointer; white-space: nowrap;
+  text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: .25em; }
+.part:hover { text-decoration-thickness: 2px; }
+.part:focus-visible { outline: 3px solid var(--ink); outline-offset: 1px; }
+.part[aria-pressed="true"] { color: var(--bad); }
+.still header { display: none; }
+.still body { grid-template-rows: 1fr; }
+.still .part { text-decoration: none; }
+@media (max-width: 40rem) {
+  #verdict { max-width: none; right: 1rem; left: 1rem; top: 1.4rem; }
+  .part { padding: .8em .2em; }
+}
+</style>
+</head>
+<body>
+<header>
+  <p><strong>Wif-G finds the part of your connection that is at fault.</strong> Select a part below to break it, then select it again to repair it.</p>
+  <a href="https://github.com/U-C4N/Wif-G">Get Wif-G on GitHub</a>
+</header>
+<main id="stage">
+  <div id="verdict" role="status" data-state="ok"><h1></h1><p></p></div>
+</main>
+<script src="vendor/three.min.js"></script>
+<script src="scene.js"></script>
+</body>
+</html>
