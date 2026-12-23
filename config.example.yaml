@@ -21,7 +21,7 @@ performance:
   latency_samples: 10      # Number of ping samples
   jitter_samples: 20       # Number of jitter test samples
   packet_loss_probes: 50   # Number of packet loss probes
-  bandwidth_duration: 5.0  # Bandwidth test duration in seconds
+  bandwidth_duration: 10.0  # Seconds for download and for upload; shorter is less accurate
   timeout: 2.0             # General test timeout
 
 # Security Scoring Thresholds

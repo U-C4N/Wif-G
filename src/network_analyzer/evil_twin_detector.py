@@ -5,6 +5,8 @@ import platform
 from typing import Dict, List, Optional
 from dataclasses import dataclass
 
+from .system import text_mode
+
 logger = logging.getLogger(__name__)
 
 
@@ -55,7 +57,7 @@ class EvilTwinDetector:
             result = subprocess.run(
                 ['netsh', 'wlan', 'show', 'networks', 'mode=bssid'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=15
             )
             self._parse_netsh_output(result.stdout)
@@ -69,7 +71,7 @@ class EvilTwinDetector:
                 ['nmcli', '-t', '-f',
                  'SSID,BSSID,SIGNAL,CHAN,SECURITY', 'dev', 'wifi', 'list'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=15
             )
             for line in result.stdout.strip().split('\n'):

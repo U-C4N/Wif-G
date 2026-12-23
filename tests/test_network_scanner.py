@@ -1,4 +1,4 @@
-import subprocess
+import socket
 from unittest.mock import patch, MagicMock
 import pytest
 
@@ -11,40 +11,61 @@ def scanner():
 
 
 class TestNetworkScanner:
-    @patch('src.network_analyzer.network_scanner.netifaces')
-    def test_scan_interfaces(self, mock_netifaces, scanner):
-        mock_netifaces.AF_INET = 2
-        mock_netifaces.interfaces.return_value = ['eth0', 'lo']
-        mock_netifaces.ifaddresses.side_effect = [
-            {2: [{'addr': '192.168.1.100', 'netmask': '255.255.255.0', 'broadcast': '192.168.1.255'}]},
-            {2: [{'addr': '127.0.0.1', 'netmask': '255.0.0.0'}]},
-        ]
+    @patch('src.network_analyzer.network_scanner.psutil')
+    def test_scan_interfaces_skips_disconnected(self, mock_psutil, scanner):
+        def address(ip):
+            return MagicMock(family=socket.AF_INET, address=ip, netmask='255.255.255.0', broadcast=None)
+
+        mock_psutil.net_if_stats.return_value = {'Wi-Fi': MagicMock(isup=True), 'Ethernet': MagicMock(isup=False)}
+        mock_psutil.net_if_addrs.return_value = {
+            'Wi-Fi': [address('192.168.1.100')], 'Ethernet': [address('169.254.1.1')]}
 
         scanner._scan_interfaces()
 
-        assert 'eth0' in scanner.interfaces
-        assert scanner.interfaces['eth0']['ip'] == '192.168.1.100'
-        assert scanner.local_ip == '192.168.1.100'
+        assert list(scanner.interfaces) == ['Wi-Fi']
+        assert scanner.interfaces['Wi-Fi']['ip'] == '192.168.1.100'
 
-    @patch('src.network_analyzer.network_scanner.netifaces')
-    def test_scan_gateway(self, mock_netifaces, scanner):
-        mock_netifaces.AF_INET = 2
-        mock_netifaces.gateways.return_value = {
-            'default': {2: ('192.168.1.1', 'eth0')}
-        }
+    def test_local_ip_comes_from_the_routing_table(self, scanner):
+        """A virtual adapter (WSL, Hyper-V) used to win because it was listed last."""
+        with patch('src.network_analyzer.network_scanner.socket.socket') as mock_socket:
+            mock_socket.return_value.__enter__.return_value.getsockname.return_value = ('192.168.1.167', 50000)
+            assert scanner._detect_local_ip() == '192.168.1.167'
 
+    @patch('src.network_analyzer.network_scanner.subprocess.run')
+    def test_scan_gateway_windows_prefers_lowest_metric(self, mock_run, scanner):
+        scanner._is_windows = True
+        mock_run.return_value = MagicMock(stdout=(
+            'Etkin Yollar:\n'
+            '          0.0.0.0          0.0.0.0      10.0.0.1       10.0.0.5     50\n'
+            '          0.0.0.0          0.0.0.0      192.168.1.1    192.168.1.167     35\n'))
         scanner._scan_gateway()
-
         assert scanner.gateway == '192.168.1.1'
 
-    @patch('src.network_analyzer.network_scanner.netifaces')
-    def test_scan_gateway_no_default(self, mock_netifaces, scanner):
-        mock_netifaces.AF_INET = 2
-        mock_netifaces.gateways.return_value = {'default': {}}
-
+    @patch('src.network_analyzer.network_scanner.subprocess.run')
+    def test_scan_gateway_linux(self, mock_run, scanner):
+        scanner._is_windows = False
+        mock_run.return_value = MagicMock(stdout='default via 192.168.1.1 dev wlan0 proto dhcp metric 600\n')
         scanner._scan_gateway()
+        assert scanner.gateway == '192.168.1.1'
 
+    @patch('src.network_analyzer.network_scanner.subprocess.run')
+    def test_scan_gateway_no_default(self, mock_run, scanner):
+        mock_run.return_value = MagicMock(stdout='')
+        scanner._scan_gateway()
         assert scanner.gateway is None
+
+    def test_wifi_info_uses_measured_dbm(self, scanner):
+        scanner._is_windows = True
+        link = MagicMock(ssid='MyWiFi', rssi=-66)
+        with patch('src.network_analyzer.network_scanner.wlan.current_connection', return_value=link):
+            scanner._scan_wifi_info()
+        assert (scanner.ssid, scanner.signal_strength) == ('MyWiFi', -66)
+
+    @pytest.mark.parametrize('ip, external', [
+        ('8.8.8.8', True), ('192.168.1.5', False), ('172.20.0.1', False), ('172.40.0.1', True),
+        ('fe80::1%14', False), ('fd00::1', False), ('2606:4700:4700::1111', True), ('0.0.0.0', False)])
+    def test_is_external_ip(self, ip, external):
+        assert NetworkScanner._is_external_ip(ip) is external
 
     @patch('src.network_analyzer.network_scanner.platform')
     @patch('src.network_analyzer.network_scanner.subprocess.run')
@@ -85,7 +106,7 @@ class TestNetworkScanner:
         scanner._scan_wifi_info()
 
         assert scanner.ssid == 'HomeWiFi'
-        assert scanner.signal_strength == 72
+        assert scanner.signal_strength == -64  # 72 percent, not 72 dBm
 
     @patch('src.network_analyzer.network_scanner.psutil')
     def test_get_network_stats(self, mock_psutil, scanner):

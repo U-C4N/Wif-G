@@ -14,6 +14,57 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Export reports (JSON, CSV, PDF)
 - IPv6 support
 
+## [2.1.0] - 2026-12-22
+
+### Added
+- `start.bat`: sets itself up on the first start and opens the menu
+- Fault finder that names the faulty part (PC, Wi-Fi, router, line, DNS) and reads the Windows network logs
+- Driver check through Windows Update, plus faulty devices and old network drivers
+- Reversible speed options with measurement and verification; repair tools
+- Speed test with upload and latency under load
+- Interface in 11 languages: English (default), Turkish, German, Spanish, French, Italian, Dutch, Polish, Portuguese, Russian and Chinese; chosen in the menu or with `--lang`
+- `--open`, and the scans `diagnose`, `drivers` and `speed`
+- Interactive three.js scene in `docs/`, also shown in the README
+
+### Changed
+- New HTML and PDF report that shows the way from this PC to the internet, the measured speed and what needs attention first
+- Creating a report from the menu offers to run the checks it would lack, including the speed test
+- New `rich` interface; the menu no longer needs administrator rights to start
+- On Windows, the Nagle, ECN and timestamp tweaks are no longer offered; measured speed options replace them
+- `netifaces` (unmaintained, needs a compiler) and `colorama` are no longer required
+
+### Fixed
+- The app did not start without `netifaces`
+- A virtual adapter (WSL, Hyper-V) was shown as the local IP address
+- SMBv1 was reported as enabled on Windows versions that no longer have its registry value
+- The speed test showed 0 Mbps when its only server was down
+- The download test failed for up to an hour once Cloudflare's data quota was used up (HTTP 429); spare servers now take over
+- Upload speed counted data that had only reached the send buffer, or that the server rejected (HTTP 413); now only confirmed data counts
+- Download and upload speed included the slow start of the connections; each direction now runs 10 seconds and leaves out the first 3
+- A speed test run from the menu never reached the report
+- The security scan in the menu ignored latency, jitter and packet loss
+- Traceroute showed invented hops
+- Normal programs were flagged as suspicious; valid signatures now count
+- DNS problems lowered the security score twice; security thresholds in the configuration were ignored
+- `--compare` compared the two last saved scans instead of the current one
+- DNS changes were reported as successful even when Windows refused them
+- Network names could inject HTML into reports; Turkish letters were missing in PDF reports
+- Localized Windows output (interface names, ARP table, signal) was misread
+- Database connections were left open
+- The test suite could change DNS, TCP and registry settings of the PC it ran on
+
+## [2.0.0] - 2026-02-07
+
+### Added
+- Terminal interface with tables, panels and progress bars, and an interactive menu (`--interactive`)
+- PDF reports (`--export pdf`)
+- ARP spoofing detection
+- Evil Twin detection: rogue access points with the same network name
+- Connections per process and bandwidth per process
+- SMB and RDP hardening check
+- Wi-Fi profile manager and channel analyzer
+- Windows TCP/IP tuning and MTU optimization
+
 ## [1.0.0] - 2025-01-28
 
 ### Added

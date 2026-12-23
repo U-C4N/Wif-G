@@ -7,6 +7,8 @@ from src.network_analyzer.performance_tester import (
     PerformanceTests, LatencyResult, JitterResult,
     PacketLossResult, BandwidthResult
 )
+from src.network_analyzer.icmp import PingStats
+from src.network_analyzer.speedtest import SpeedResult
 
 
 @pytest.fixture
@@ -125,14 +127,22 @@ class TestPerformanceTests:
         assert result is False
 
     @pytest.mark.asyncio
-    async def test_bandwidth_estimate_fallback(self, perf_tester):
-        with patch('asyncio.wait_for', new_callable=AsyncMock) as mock_wait:
-            mock_wait.side_effect = asyncio.TimeoutError()
-            with patch.object(perf_tester, '_fallback_bandwidth_test', new_callable=AsyncMock) as mock_fallback:
-                mock_fallback.return_value = 0
-                result = await perf_tester.bandwidth_estimate(test_duration=1.0)
+    async def test_bandwidth_estimate_unreachable_server(self, perf_tester):
+        unreachable = SpeedResult(None, None, None, None, 0, 1.0)
+        with patch('src.network_analyzer.speedtest.run_speed_test', return_value=unreachable):
+            result = await perf_tester.bandwidth_estimate(test_duration=1.0)
 
         assert isinstance(result, BandwidthResult)
+        assert result.download_speed_mbps == 0
+
+    @pytest.mark.asyncio
+    async def test_real_ping_is_preferred_over_tcp(self, perf_tester):
+        with patch('src.network_analyzer.icmp.ping_series',
+                   return_value=PingStats('8.8.8.8', 4, [10.0, 11.0, 12.0])):
+            loss = await perf_tester.packet_loss_test(probes=4)
+            latencies = await perf_tester._measure_latencies('8.8.8.8', 4, 1.0)
+        assert loss.loss_percentage == 25.0
+        assert latencies == [10.0, 11.0, 12.0]
 
     def test_default_targets(self):
         tester = PerformanceTests()

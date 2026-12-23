@@ -2,8 +2,9 @@ import sqlite3
 import json
 import logging
 import os
+from contextlib import contextmanager
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -13,7 +14,7 @@ DEFAULT_DB_PATH = os.path.join(os.path.expanduser('~'), '.wifg', 'history.db')
 class ScanDatabase:
     def __init__(self, db_path: Optional[str] = None):
         self._db_path = db_path or DEFAULT_DB_PATH
-        os.makedirs(os.path.dirname(self._db_path), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(self._db_path)), exist_ok=True)
         self._init_db()
 
     def _init_db(self) -> None:
@@ -32,10 +33,18 @@ class ScanDatabase:
                 ON scans(timestamp)
             ''')
 
-    def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self._db_path)
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Commit on success and always close; sqlite3's own block never closes."""
+        conn = sqlite3.connect(self._db_path)
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
-    def save_scan(self, scan_data: Dict[str, Any], security_score: int, total_issues: int) -> int:
+    def save_scan(self, scan_data: Dict[str, Any], security_score: Optional[int],
+                  total_issues: Optional[int]) -> int:
         timestamp = datetime.now().isoformat()
         data_json = json.dumps(scan_data, default=str)
 

@@ -5,6 +5,10 @@ import platform
 from typing import Dict, List, Optional
 from dataclasses import dataclass, field
 
+from . import wlan
+from .i18n import t
+from .system import text_mode
+
 logger = logging.getLogger(__name__)
 
 # Non-overlapping channels for 2.4 GHz
@@ -13,6 +17,9 @@ NON_OVERLAPPING_2GHZ = [1, 6, 11]
 # Common 5 GHz channels
 CHANNELS_5GHZ = [36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112,
                  116, 120, 124, 128, 132, 136, 140, 144, 149, 153, 157, 161, 165]
+
+# Channels a router may use without pausing for radar checks
+NON_DFS_5GHZ = [36, 40, 44, 48, 149, 153, 157, 161]
 
 
 @dataclass
@@ -46,7 +53,9 @@ class ChannelRecommendation:
 
 
 class WiFiChannelAnalyzer:
-    def __init__(self):
+    def __init__(self, own_ssid: Optional[str] = None):
+        # The user's own router is not interference to itself.
+        self._own_ssid = own_ssid
         self._access_points: List[AccessPoint] = []
         self._channel_analysis: Dict[str, List[ChannelInfo]] = {
             '2.4GHz': [],
@@ -63,10 +72,19 @@ class WiFiChannelAnalyzer:
         self._access_points = []
 
         try:
+            networks = wlan.scan_networks()
+        except wlan.WlanAccessDenied as e:
+            logger.warning("%s", e)
+            networks = []
+        if networks:
+            self.load_networks(networks)
+            return self._access_points
+
+        try:
             result = subprocess.run(
                 ['netsh', 'wlan', 'show', 'networks', 'mode=bssid'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=15
             )
             if result.returncode != 0:
@@ -79,6 +97,23 @@ class WiFiChannelAnalyzer:
             logger.debug("Could not scan WiFi networks: %s", e)
 
         return self._access_points
+
+    def load_networks(self, networks: List[wlan.WifiNetwork]) -> None:
+        """Use scan results from the WLAN API. 6 GHz is never crowded enough to rank."""
+        self._access_points = [
+            AccessPoint(ssid=n.ssid, bssid=n.bssid, signal=n.quality, channel=n.channel,
+                        band=n.band, authentication='', encryption='')
+            for n in networks if n.band in self._channel_analysis]
+
+    def better_channel(self, channel: Optional[int], band: Optional[str],
+                       min_gain: float) -> Optional[int]:
+        """A clearly quieter channel in the same band, or None if staying is fine."""
+        if not channel or band not in self._channel_analysis:
+            return None
+        candidates = NON_OVERLAPPING_2GHZ if band == '2.4GHz' else NON_DFS_5GHZ
+        scores = {ch: self._calculate_interference(ch, band) for ch in candidates}
+        best = min(scores, key=scores.get)
+        return best if self._calculate_interference(channel, band) - scores[best] >= min_gain else None
 
     def _parse_network_output(self, output: str) -> None:
         """Parse netsh wlan show networks mode=bssid output."""
@@ -179,7 +214,7 @@ class WiFiChannelAnalyzer:
         score = 0.0
 
         for ap in self._access_points:
-            if ap.band != band:
+            if ap.band != band or (self._own_ssid and ap.ssid == self._own_ssid):
                 continue
 
             if band == '2.4GHz':
@@ -242,10 +277,11 @@ class WiFiChannelAnalyzer:
         current_2g = current_channel if current_channel and current_channel < 36 else None
 
         if current_2g and current_2g == best_channel:
-            reason = f'Kanal {best_channel} zaten en uygun kanal (girismim skoru: {best_score:.0f})'
+            reason = t('Channel {channel} is already the best one (interference: {score:.0f})',
+                       channel=best_channel, score=best_score)
         else:
-            reason = (f'Kanal {best_channel} en az yogun kanal '
-                      f'({ap_count} AG, girisim skoru: {best_score:.0f})')
+            reason = t('Channel {channel} is the quietest ({count} networks, interference: {score:.0f})',
+                       channel=best_channel, count=ap_count, score=best_score)
 
         return ChannelRecommendation(
             band='2.4GHz',
@@ -284,10 +320,11 @@ class WiFiChannelAnalyzer:
         current_5g = current_channel if current_channel and current_channel >= 36 else None
 
         if current_5g and current_5g == best_channel:
-            reason = f'Kanal {best_channel} zaten en uygun 5GHz kanali (girisim skoru: {best_score:.0f})'
+            reason = t('Channel {channel} is already the best 5GHz one (interference: {score:.0f})',
+                       channel=best_channel, score=best_score)
         else:
-            reason = (f'Kanal {best_channel} en az yogun 5GHz kanali '
-                      f'({ap_count} AG, girisim skoru: {best_score:.0f})')
+            reason = t('Channel {channel} is the quietest 5GHz one ({count} networks, interference: {score:.0f})',
+                       channel=best_channel, count=ap_count, score=best_score)
 
         return ChannelRecommendation(
             band='5GHz',
@@ -303,7 +340,7 @@ class WiFiChannelAnalyzer:
             result = subprocess.run(
                 ['netsh', 'wlan', 'show', 'interfaces'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             match = re.search(r'Channel\s*:\s*(\d+)', result.stdout)

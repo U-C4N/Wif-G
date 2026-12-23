@@ -2,7 +2,7 @@ import socket
 from unittest.mock import patch, MagicMock, mock_open
 import pytest
 
-from src.network_analyzer.dns_analyzer import DNSAnalyzer, DNSServer, validate_ip
+from src.network_analyzer.dns_analyzer import DNSAnalyzer, DNSServer, validate_ip, benchmark_dns, query_dns
 
 
 class TestValidateIP:
@@ -52,26 +52,42 @@ class TestDNSAnalyzer:
         servers = analyzer._get_dns_windows()
         assert '8.8.8.8' in servers
 
-    @patch('src.network_analyzer.dns_analyzer.socket.socket')
-    def test_measure_dns_response_success(self, mock_socket_class, analyzer):
-        mock_sock = MagicMock()
-        mock_sock.recvfrom.return_value = (b'\x00' * 64, ('8.8.8.8', 53))
-        mock_socket_class.return_value = mock_sock
+    @staticmethod
+    def _reply(query, answers=1, rcode=0):
+        return query[:2] + bytes([0x81, 0x80 | rcode]) + b'\x00\x01' + bytes([0, answers]) + b'\x00' * 40
 
-        result = analyzer._measure_dns_response('8.8.8.8')
-        assert result is not None
-        assert isinstance(result, float)
-        mock_sock.close.assert_called_once()
+    @pytest.fixture
+    def server(self):
+        """A socket that answers each query with whatever `server.make` builds."""
+        with patch('src.network_analyzer.dns_analyzer.socket.socket') as mock_socket:
+            sock = mock_socket.return_value.__enter__.return_value
+            sock.make = self._reply
+            sock.recv.side_effect = lambda size: sock.make(sock.sendto.call_args[0][0])
+            yield sock
 
-    @patch('src.network_analyzer.dns_analyzer.socket.socket')
-    def test_measure_dns_response_timeout(self, mock_socket_class, analyzer):
-        mock_sock = MagicMock()
-        mock_sock.sendto.side_effect = socket.error("timeout")
-        mock_socket_class.return_value = mock_sock
+    def test_measure_dns_response_success(self, analyzer, server):
+        assert isinstance(analyzer._measure_dns_response('8.8.8.8'), float)
 
-        result = analyzer._measure_dns_response('8.8.8.8')
-        assert result is None
-        mock_sock.close.assert_called_once()
+    def test_measure_dns_response_timeout(self, analyzer, server):
+        server.sendto.side_effect = socket.error("timeout")
+        assert analyzer._measure_dns_response('8.8.8.8') is None
+
+    @pytest.mark.parametrize('make', [
+        lambda q: b'\xff\xff' + TestDNSAnalyzer._reply(q)[2:] if q[:2] != b'\xff\xff' else b'',
+        lambda q: TestDNSAnalyzer._reply(q, rcode=2),
+        lambda q: TestDNSAnalyzer._reply(q, answers=0),
+        lambda q: b'short',
+    ], ids=['foreign id', 'server failure', 'no answer', 'truncated'])
+    def test_bad_replies_do_not_count_as_working_dns(self, server, make):
+        server.make = make
+        assert query_dns('8.8.8.8', 'google.com') is None
+
+    def test_benchmark_puts_dead_servers_last(self):
+        speeds = {'1.1.1.1': 12.0, '8.8.8.8': 5.0, '9.9.9.9': None}
+        with patch('src.network_analyzer.dns_analyzer.query_dns', side_effect=lambda ip, *a: speeds[ip]):
+            results = benchmark_dns({ip: ip for ip in speeds}, rounds=1)
+        assert [r.ip for r in results] == ['8.8.8.8', '1.1.1.1', '9.9.9.9']
+        assert results[-1].median_ms is None
 
     def test_measure_dns_response_invalid_ip(self, analyzer):
         result = analyzer._measure_dns_response('not_valid')

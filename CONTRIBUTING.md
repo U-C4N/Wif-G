@@ -90,6 +90,14 @@ git checkout -b docs/update-readme
    pytest --cov=src tests/
    ```
 
+5. **Interface Texts**
+   ```python
+   # English text is the key; values go in as named placeholders
+   t('Router ({gateway}) is healthy', gateway=gateway)
+   ```
+   Add the translation to every file in `src/network_analyzer/locales/`.
+   `pytest tests/test_i18n.py` lists what is missing.
+
 #### Commit Messages
 
 Please use the Conventional Commits format:
@@ -254,7 +262,6 @@ from typing import Dict, List
 
 # Third-party
 import psutil
-import netifaces
 
 # Local
 from src.network_analyzer import NetworkScanner

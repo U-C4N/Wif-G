@@ -5,6 +5,9 @@ import platform
 from typing import Dict, List, Optional
 from dataclasses import dataclass
 
+from .i18n import t
+from .system import text_mode
+
 logger = logging.getLogger(__name__)
 
 
@@ -62,13 +65,13 @@ class ArpAnalyzer:
             result = subprocess.run(
                 ['arp', '-a'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=10
             )
             current_interface = 'unknown'
             for line in result.stdout.split('\n'):
                 iface_match = re.search(
-                    r'Interface:\s*(\d+\.\d+\.\d+\.\d+)', line
+                    r'(\d+\.\d+\.\d+\.\d+)\s+---\s+0x', line
                 )
                 if iface_match:
                     current_interface = iface_match.group(1)
@@ -99,7 +102,7 @@ class ArpAnalyzer:
             result = subprocess.run(
                 ['arp', '-n'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=10
             )
             for line in result.stdout.split('\n')[1:]:
@@ -143,10 +146,9 @@ class ArpAnalyzer:
             if len(ips) > 1:
                 self._alerts.append(ArpSpoofingAlert(
                     alert_type='duplicate_mac',
-                    description=(
-                        f"MAC address {mac} is associated with multiple IPs: "
-                        f"{', '.join(ips)}. This may indicate ARP spoofing."
-                    ),
+                    description=t('MAC address {mac} is associated with multiple IPs: {ips}. This may indicate ARP '
+                                  'spoofing.',
+                                  mac=mac, ips=', '.join(ips)),
                     risk_level='critical',
                     affected_ips=ips,
                     suspicious_mac=mac
@@ -168,11 +170,9 @@ class ArpAnalyzer:
                 and self._gateway_mac != self._previous_gateway_mac):
             alert = ArpSpoofingAlert(
                 alert_type='gateway_mac_changed',
-                description=(
-                    f"Gateway ({self._gateway}) MAC address changed from "
-                    f"{self._previous_gateway_mac} to {self._gateway_mac}. "
-                    f"This may indicate ARP spoofing or gateway replacement."
-                ),
+                description=t('Gateway ({gateway}) MAC address changed from {old} to {new}. This may indicate ARP '
+                              'spoofing or gateway replacement.',
+                              gateway=self._gateway, old=self._previous_gateway_mac, new=self._gateway_mac),
                 risk_level='critical',
                 affected_ips=[self._gateway],
                 suspicious_mac=self._gateway_mac

@@ -75,6 +75,31 @@ class TestSecurityAnalyzer:
 
         assert any(i.title == 'High network error rate' for i in sa.issues)
 
+    def test_few_errors_in_heavy_traffic_are_normal(self, mock_deps):
+        ns, ps, dns = mock_deps
+        ns.get_network_stats.return_value = {
+            'bytes_sent': 1, 'bytes_recv': 1, 'packets_sent': 5_000_000, 'packets_recv': 5_000_000,
+            'errors_in': 200, 'errors_out': 0, 'drop_in': 60, 'drop_out': 0}
+        sa = SecurityAnalyzer(ns, ps, dns)
+        sa.analyze()
+        assert not sa.issues
+
+    def test_configured_thresholds_are_used(self, mock_deps):
+        ns, ps, dns = mock_deps
+        ns.signal_strength = -65
+        sa = SecurityAnalyzer(ns, ps, dns, thresholds={'signal_weak_dbm': -60})
+        sa.analyze()
+        assert any(i.title == 'Weak WiFi signal' for i in sa.issues)
+
+    def test_router_dns_is_counted_once(self, mock_deps):
+        ns, ps, dns = mock_deps
+        dns.dns_warnings = ['DNS server 192.168.1.1 is not a known public DNS']
+        dns.get_dns_recommendations.return_value = [
+            {'type': 'warning', 'message': 'not public', 'suggestion': 'x'}]
+        sa = SecurityAnalyzer(ns, ps, dns)
+        sa.analyze()
+        assert len(sa.issues) == 1
+
     def test_weak_wifi_signal(self, mock_deps):
         ns, ps, dns = mock_deps
         ns.signal_strength = -80

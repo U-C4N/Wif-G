@@ -5,6 +5,9 @@ import platform
 from typing import Dict, List, Optional
 from dataclasses import dataclass
 
+from .i18n import mark, t
+from .system import text_mode
+
 logger = logging.getLogger(__name__)
 
 
@@ -50,76 +53,59 @@ class HardeningChecker:
         if smb1_enabled is True:
             smb_issues.append(HardeningIssue(
                 protocol='SMB',
-                check_name='SMBv1 Protocol',
+                check_name=mark('SMBv1 Protocol'),
                 status='VULNERABLE',
                 risk_level='critical',
-                description=(
-                    'SMBv1 is enabled. This protocol has known critical '
-                    'vulnerabilities (EternalBlue/WannaCry).'
-                ),
-                recommendation=(
-                    'Disable SMBv1: Run PowerShell as Admin and execute '
-                    'Disable-WindowsOptionalFeature -Online '
-                    '-FeatureName SMB1Protocol'
-                )
+                description=t('SMBv1 is enabled. This protocol has known critical vulnerabilities '
+                              '(EternalBlue/WannaCry).'),
+                recommendation=t('Disable SMBv1: Run PowerShell as Admin and execute '
+                                 'Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol')
             ))
         elif smb1_enabled is False:
             smb_issues.append(HardeningIssue(
                 protocol='SMB',
-                check_name='SMBv1 Protocol',
+                check_name=mark('SMBv1 Protocol'),
                 status='SECURE',
                 risk_level='low',
-                description='SMBv1 is disabled.',
-                recommendation='No action needed.'
+                description=t('SMBv1 is disabled.'),
+                recommendation=t('No action needed.')
             ))
 
         signing = self._smb_config.get('signing_required')
         if signing is False:
             smb_issues.append(HardeningIssue(
                 protocol='SMB',
-                check_name='SMB Signing',
+                check_name=mark('SMB Signing'),
                 status='VULNERABLE',
                 risk_level='high',
-                description=(
-                    'SMB signing is not required. This allows '
-                    'man-in-the-middle attacks on SMB connections.'
-                ),
-                recommendation=(
-                    'Enable SMB signing via Group Policy: Computer '
-                    'Configuration > Policies > Windows Settings > '
-                    'Security Settings > Local Policies > Security Options > '
-                    '"Microsoft network server: Digitally sign communications '
-                    '(always)" = Enabled'
-                )
+                description=t('SMB signing is not required. This allows man-in-the-middle attacks on SMB '
+                              'connections.'),
+                recommendation=t('Enable SMB signing via Group Policy: Computer Configuration > Policies > Windows '
+                                 'Settings > Security Settings > Local Policies > Security Options > "Microsoft '
+                                 'network server: Digitally sign communications (always)" = Enabled')
             ))
 
         encryption = self._smb_config.get('encryption_required')
         if encryption is False:
             smb_issues.append(HardeningIssue(
                 protocol='SMB',
-                check_name='SMB Encryption',
+                check_name=mark('SMB Encryption'),
                 status='WARNING',
                 risk_level='medium',
-                description='SMB encryption is not required.',
-                recommendation=(
-                    'Consider enabling SMB encryption for sensitive shares '
-                    'using Set-SmbServerConfiguration '
-                    '-EncryptData $true'
-                )
+                description=t('SMB encryption is not required.'),
+                recommendation=t('Consider enabling SMB encryption for sensitive shares using '
+                                 'Set-SmbServerConfiguration -EncryptData $true')
             ))
 
         if 445 in self._open_ports:
             smb_issues.append(HardeningIssue(
                 protocol='SMB',
-                check_name='SMB Port Exposure',
+                check_name=mark('SMB Port Exposure'),
                 status='WARNING',
                 risk_level='high',
-                description='SMB port 445 is open and accessible.',
-                recommendation=(
-                    'Block SMB port 445 from external access using '
-                    'Windows Firewall. SMB should only be accessible '
-                    'within trusted networks.'
-                )
+                description=t('SMB port 445 is open and accessible.'),
+                recommendation=t('Block SMB port 445 from external access using Windows Firewall. SMB should only '
+                                 'be accessible within trusted networks.')
             ))
 
         self._issues.extend(smb_issues)
@@ -134,7 +120,8 @@ class HardeningChecker:
 
         config.update(self._check_smb_via_registry())
 
-        if config['smb1_enabled'] is None:
+        # A missing registry value means "Windows default", not "enabled".
+        if None in config.values():
             ps_config = self._check_smb_via_powershell()
             for key, value in ps_config.items():
                 if config.get(key) is None:
@@ -155,16 +142,14 @@ class HardeningChecker:
                  r'\LanmanServer\Parameters',
                  '/v', 'SMB1'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             if result.returncode == 0:
-                match = re.search(r'SMB1\s+REG_DWORD\s+0x(\d+)',
+                match = re.search(r'SMB1\s+REG_DWORD\s+0x([0-9a-fA-F]+)',
                                   result.stdout)
                 if match:
                     config['smb1_enabled'] = int(match.group(1), 16) != 0
-            else:
-                config['smb1_enabled'] = True
         except (subprocess.TimeoutExpired, FileNotFoundError,
                 subprocess.SubprocessError) as e:
             logger.debug("Registry SMB1 check failed: %s", e)
@@ -176,12 +161,12 @@ class HardeningChecker:
                  r'\LanmanServer\Parameters',
                  '/v', 'RequireSecuritySignature'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             if result.returncode == 0:
                 match = re.search(
-                    r'RequireSecuritySignature\s+REG_DWORD\s+0x(\d+)',
+                    r'RequireSecuritySignature\s+REG_DWORD\s+0x([0-9a-fA-F]+)',
                     result.stdout
                 )
                 if match:
@@ -207,7 +192,7 @@ class HardeningChecker:
                  'RequireSecuritySignature,EncryptData | '
                  'Format-List'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=10
             )
             if result.returncode == 0:
@@ -251,72 +236,51 @@ class HardeningChecker:
         if rdp_enabled is True:
             rdp_issues.append(HardeningIssue(
                 protocol='RDP',
-                check_name='RDP Service',
+                check_name=mark('RDP Service'),
                 status='WARNING',
                 risk_level='medium',
-                description='Remote Desktop is enabled on this machine.',
-                recommendation=(
-                    'If RDP is not needed, disable it in System Properties '
-                    '> Remote tab. If needed, ensure it is protected by '
-                    'VPN or firewall rules.'
-                )
+                description=t('Remote Desktop is enabled on this machine.'),
+                recommendation=t('If RDP is not needed, disable it in System Properties > Remote tab. If needed, '
+                                 'ensure it is protected by VPN or firewall rules.')
             ))
 
         nla_enabled = self._rdp_config.get('nla_enabled')
         if rdp_enabled and nla_enabled is False:
             rdp_issues.append(HardeningIssue(
                 protocol='RDP',
-                check_name='Network Level Authentication (NLA)',
+                check_name=mark('Network Level Authentication (NLA)'),
                 status='VULNERABLE',
                 risk_level='high',
-                description=(
-                    'Network Level Authentication is disabled for RDP. '
-                    'This allows attackers to interact with the login screen '
-                    'without first authenticating.'
-                ),
-                recommendation=(
-                    'Enable NLA: System Properties > Remote tab > '
-                    'check "Allow connections only from computers running '
-                    'Remote Desktop with Network Level Authentication"'
-                )
+                description=t('Network Level Authentication is disabled for RDP. This allows attackers to interact '
+                              'with the login screen without first authenticating.'),
+                recommendation=t('Enable NLA: System Properties > Remote tab > check "Allow connections only from '
+                                 'computers running Remote Desktop with Network Level Authentication"')
             ))
 
         security_layer = self._rdp_config.get('security_layer')
         if security_layer is not None and security_layer == 0:
             rdp_issues.append(HardeningIssue(
                 protocol='RDP',
-                check_name='RDP Security Layer',
+                check_name=mark('RDP Security Layer'),
                 status='VULNERABLE',
                 risk_level='high',
-                description=(
-                    'RDP is using the legacy RDP Security Layer (value=0) '
-                    'instead of TLS. This is vulnerable to '
-                    'man-in-the-middle attacks.'
-                ),
-                recommendation=(
-                    'Set Security Layer to TLS (2) via Group Policy: '
-                    'Computer Configuration > Admin Templates > '
-                    'Windows Components > Remote Desktop Services > '
-                    'Remote Desktop Session Host > Security > '
-                    '"Require use of specific security layer" = SSL/TLS'
-                )
+                description=t('RDP is using the legacy RDP Security Layer (value=0) instead of TLS. This is '
+                              'vulnerable to man-in-the-middle attacks.'),
+                recommendation=t('Set Security Layer to TLS (2) via Group Policy: Computer Configuration > Admin '
+                                 'Templates > Windows Components > Remote Desktop Services > Remote Desktop '
+                                 'Session Host > Security > "Require use of specific security layer" = SSL/TLS')
             ))
 
         if 3389 in self._open_ports:
             rdp_issues.append(HardeningIssue(
                 protocol='RDP',
-                check_name='RDP Port Exposure',
+                check_name=mark('RDP Port Exposure'),
                 status='WARNING',
                 risk_level='high',
-                description=(
-                    'RDP is accessible on the default port 3389. '
-                    'This port is heavily targeted by brute-force attacks.'
-                ),
-                recommendation=(
-                    'Change the default RDP port or restrict access via '
-                    'firewall to trusted IPs only. Use a VPN for remote '
-                    'access instead of exposing RDP directly.'
-                )
+                description=t('RDP is accessible on the default port 3389. This port is heavily targeted by '
+                              'brute-force attacks.'),
+                recommendation=t('Change the default RDP port or restrict access via firewall to trusted IPs only. '
+                                 'Use a VPN for remote access instead of exposing RDP directly.')
             ))
 
         self._issues.extend(rdp_issues)
@@ -336,12 +300,12 @@ class HardeningChecker:
                  r'\Terminal Server',
                  '/v', 'fDenyTSConnections'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             if result.returncode == 0:
                 match = re.search(
-                    r'fDenyTSConnections\s+REG_DWORD\s+0x(\d+)',
+                    r'fDenyTSConnections\s+REG_DWORD\s+0x([0-9a-fA-F]+)',
                     result.stdout
                 )
                 if match:
@@ -357,12 +321,12 @@ class HardeningChecker:
                  r'\Terminal Server\WinStations\RDP-Tcp',
                  '/v', 'UserAuthentication'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             if result.returncode == 0:
                 match = re.search(
-                    r'UserAuthentication\s+REG_DWORD\s+0x(\d+)',
+                    r'UserAuthentication\s+REG_DWORD\s+0x([0-9a-fA-F]+)',
                     result.stdout
                 )
                 if match:
@@ -378,12 +342,12 @@ class HardeningChecker:
                  r'\Terminal Server\WinStations\RDP-Tcp',
                  '/v', 'SecurityLayer'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             if result.returncode == 0:
                 match = re.search(
-                    r'SecurityLayer\s+REG_DWORD\s+0x(\d+)',
+                    r'SecurityLayer\s+REG_DWORD\s+0x([0-9a-fA-F]+)',
                     result.stdout
                 )
                 if match:

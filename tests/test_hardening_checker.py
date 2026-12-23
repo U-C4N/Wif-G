@@ -52,6 +52,24 @@ class TestHardeningChecker:
 
     @patch('src.network_analyzer.hardening_checker.platform')
     @patch('src.network_analyzer.hardening_checker.subprocess.run')
+    def test_missing_smb1_registry_value_is_not_an_alarm(self, mock_run, mock_platform):
+        """Current Windows has no SMB1 value; that used to be reported as critical."""
+        mock_platform.system.return_value = 'Windows'
+
+        def side_effect(cmd, **kwargs):
+            if 'powershell' in cmd:
+                return MagicMock(returncode=0, stdout=(
+                    'EnableSMB1Protocol : False\nRequireSecuritySignature : True\nEncryptData : False'))
+            return MagicMock(returncode=1, stdout='')
+
+        mock_run.side_effect = side_effect
+        checker = HardeningChecker()
+        checker.check_smb_security()
+        assert checker.smb_config['smb1_enabled'] is False
+        assert not [i for i in checker.issues if i.risk_level == 'critical']
+
+    @patch('src.network_analyzer.hardening_checker.platform')
+    @patch('src.network_analyzer.hardening_checker.subprocess.run')
     def test_smb1_disabled_secure(self, mock_run, mock_platform):
         mock_platform.system.return_value = 'Windows'
 

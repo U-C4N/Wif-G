@@ -6,11 +6,16 @@ from enum import Enum
 from .network_scanner import NetworkScanner
 from .port_scanner import PortScanner, PortInfo
 from .dns_analyzer import DNSAnalyzer
+from .config import DEFAULT_CONFIG
+from .i18n import t
 
 if TYPE_CHECKING:
     from .performance_tester import PerformanceTests, LatencyResult, PacketLossResult, JitterResult
 
 logger = logging.getLogger(__name__)
+
+
+ERROR_RATIO = 0.001
 
 
 class RiskLevel(Enum):
@@ -36,8 +41,10 @@ class SecurityAnalyzer:
         network_scanner: NetworkScanner,
         port_scanner: PortScanner,
         dns_analyzer: DNSAnalyzer,
-        performance_tester: Optional["PerformanceTests"] = None
+        performance_tester: Optional["PerformanceTests"] = None,
+        thresholds: Optional[Dict] = None
     ):
+        self._limits = {**DEFAULT_CONFIG['security'], **(thresholds or {})}
         self._network_scanner = network_scanner
         self._port_scanner = port_scanner
         self._dns_analyzer = dns_analyzer
@@ -66,8 +73,8 @@ class SecurityAnalyzer:
             severity = RiskLevel.CRITICAL if port_info.risk_level == 'critical' else RiskLevel.HIGH
 
             self._issues.append(SecurityIssue(
-                category='Port Security',
-                title=f'Dangerous port open: {port_info.port} ({port_info.service})',
+                category=t('Port Security'),
+                title=t('Dangerous port open: {port} ({service})', port=port_info.port, service=port_info.service),
                 description=port_info.description,
                 risk_level=severity,
                 recommendation=self._port_scanner.get_recommendation(port_info),
@@ -77,57 +84,52 @@ class SecurityAnalyzer:
     def _analyze_dns(self) -> None:
         for warning in self._dns_analyzer.dns_warnings:
             self._issues.append(SecurityIssue(
-                category='DNS Security',
-                title='Insecure DNS configuration',
+                category=t('DNS Security'),
+                title=t('Unknown DNS provider'),
                 description=warning,
-                risk_level=RiskLevel.MEDIUM,
-                recommendation='Switch to a known public DNS provider (Cloudflare, Google)',
+                risk_level=RiskLevel.LOW,
+                recommendation=t('Switch to a known public DNS provider (Cloudflare, Google)'),
                 auto_fixable=True
             ))
-
-        dns_recs = self._dns_analyzer.get_dns_recommendations()
-        for rec in dns_recs:
-            if rec['type'] == 'warning':
-                self._issues.append(SecurityIssue(
-                    category='DNS Security',
-                    title=rec['message'],
-                    description='Your DNS traffic may be unencrypted',
-                    risk_level=RiskLevel.MEDIUM,
-                    recommendation=rec['suggestion'],
-                    auto_fixable=True
-                ))
 
     def _analyze_network(self) -> None:
         stats = self._network_scanner.get_network_stats()
 
-        if stats['errors_in'] > 100 or stats['errors_out'] > 100:
+        # Counters run since boot, so a count only matters relative to the traffic.
+        packets = stats['packets_sent'] + stats['packets_recv']
+        errors = stats['errors_in'] + stats['errors_out']
+        drops = stats['drop_in'] + stats['drop_out']
+
+        if errors > self._limits['error_threshold'] and errors > packets * ERROR_RATIO:
             self._issues.append(SecurityIssue(
-                category='Network Health',
-                title='High network error rate',
-                description=f"Incoming errors: {stats['errors_in']}, Outgoing errors: {stats['errors_out']}",
+                category=t('Network Health'),
+                title=t('High network error rate'),
+                description=t('Incoming errors: {errors_in}, Outgoing errors: {errors_out}',
+                              errors_in=stats['errors_in'], errors_out=stats['errors_out']),
                 risk_level=RiskLevel.MEDIUM,
-                recommendation='Check your network connection and cables',
+                recommendation=t('Check your network connection and cables'),
                 auto_fixable=False
             ))
 
-        if stats['drop_in'] > 50 or stats['drop_out'] > 50:
+        if drops > self._limits['drop_threshold'] and drops > packets * ERROR_RATIO:
             self._issues.append(SecurityIssue(
-                category='Network Health',
-                title='Packet loss detected',
-                description=f"Dropped packets - Incoming: {stats['drop_in']}, Outgoing: {stats['drop_out']}",
+                category=t('Network Health'),
+                title=t('Packet loss detected'),
+                description=t('Dropped packets - Incoming: {drop_in}, Outgoing: {drop_out}',
+                              drop_in=stats['drop_in'], drop_out=stats['drop_out']),
                 risk_level=RiskLevel.LOW,
-                recommendation='Restart your router or contact your ISP',
+                recommendation=t('Restart your router or contact your ISP'),
                 auto_fixable=False
             ))
 
         signal = self._network_scanner.signal_strength
-        if signal is not None and signal < -70:
+        if signal is not None and signal < self._limits['signal_weak_dbm']:
             self._issues.append(SecurityIssue(
-                category='WiFi Quality',
-                title='Weak WiFi signal',
-                description=f'Signal strength: {signal} dBm (weak)',
+                category=t('WiFi Quality'),
+                title=t('Weak WiFi signal'),
+                description=t('Signal strength: {signal} dBm (weak)', signal=signal),
                 risk_level=RiskLevel.LOW,
-                recommendation='Move closer to the router or use a WiFi extender',
+                recommendation=t('Move closer to the router or use a WiFi extender'),
                 auto_fixable=False
             ))
 
@@ -137,54 +139,56 @@ class SecurityAnalyzer:
 
         latency_results = self._performance_results.get('latency', [])
         for result in latency_results:
-            if result.avg_latency > 200 and result.avg_latency != -1:
+            if result.avg_latency > self._limits['latency_high_ms'] and result.avg_latency != -1:
                 self._issues.append(SecurityIssue(
-                    category='Network Performance',
-                    title=f'High latency to {result.target}',
-                    description=f'Average latency: {result.avg_latency}ms (high latency can indicate network issues)',
+                    category=t('Network Performance'),
+                    title=t('High latency to {target}', target=result.target),
+                    description=t('Average latency: {latency}ms (high latency can indicate network issues)',
+                                  latency=result.avg_latency),
                     risk_level=RiskLevel.MEDIUM,
-                    recommendation='Check your network connection or contact ISP',
+                    recommendation=t('Check your network connection or contact ISP'),
                     auto_fixable=False
                 ))
-            elif result.avg_latency > 100 and result.avg_latency != -1:
+            elif result.avg_latency > self._limits['latency_elevated_ms'] and result.avg_latency != -1:
                 self._issues.append(SecurityIssue(
-                    category='Network Performance',
-                    title=f'Elevated latency to {result.target}',
-                    description=f'Average latency: {result.avg_latency}ms',
+                    category=t('Network Performance'),
+                    title=t('Elevated latency to {target}', target=result.target),
+                    description=t('Average latency: {latency}ms', latency=result.avg_latency),
                     risk_level=RiskLevel.LOW,
-                    recommendation='Consider optimizing network settings',
+                    recommendation=t('Consider optimizing network settings'),
                     auto_fixable=False
                 ))
 
         jitter_result = self._performance_results.get('jitter')
-        if jitter_result and jitter_result.jitter > 30 and jitter_result.jitter != -1:
+        if jitter_result and jitter_result.jitter > self._limits['jitter_high_ms'] and jitter_result.jitter != -1:
             self._issues.append(SecurityIssue(
-                category='Network Performance',
-                title='High network jitter detected',
-                description=f'Jitter: {jitter_result.jitter}ms (unstable connection)',
+                category=t('Network Performance'),
+                title=t('High network jitter detected'),
+                description=t('Jitter: {jitter}ms (unstable connection)', jitter=jitter_result.jitter),
                 risk_level=RiskLevel.MEDIUM,
-                recommendation='High jitter affects real-time applications, check network stability',
+                recommendation=t('High jitter affects real-time applications, check network stability'),
                 auto_fixable=False
             ))
 
         packet_loss = self._performance_results.get('packet_loss')
         if packet_loss:
-            if packet_loss.loss_percentage > 5:
+            if packet_loss.loss_percentage > self._limits['packet_loss_high_pct']:
                 self._issues.append(SecurityIssue(
-                    category='Network Performance',
-                    title='High packet loss detected',
-                    description=f'Packet loss: {packet_loss.loss_percentage}% ({packet_loss.sent - packet_loss.received}/{packet_loss.sent} packets lost)',
+                    category=t('Network Performance'),
+                    title=t('High packet loss detected'),
+                    description=t('Packet loss: {loss}% ({lost}/{sent} packets lost)',
+                                  loss=packet_loss.loss_percentage, lost=packet_loss.sent - packet_loss.received, sent=packet_loss.sent),
                     risk_level=RiskLevel.HIGH,
-                    recommendation='Significant packet loss - check cables, router, or contact ISP',
+                    recommendation=t('Significant packet loss - check cables, router, or contact ISP'),
                     auto_fixable=False
                 ))
-            elif packet_loss.loss_percentage > 1:
+            elif packet_loss.loss_percentage > self._limits['packet_loss_moderate_pct']:
                 self._issues.append(SecurityIssue(
-                    category='Network Performance',
-                    title='Moderate packet loss detected',
-                    description=f'Packet loss: {packet_loss.loss_percentage}%',
+                    category=t('Network Performance'),
+                    title=t('Moderate packet loss detected'),
+                    description=t('Packet loss: {loss}%', loss=packet_loss.loss_percentage),
                     risk_level=RiskLevel.MEDIUM,
-                    recommendation='Some packet loss detected - monitor for degradation',
+                    recommendation=t('Some packet loss detected - monitor for degradation'),
                     auto_fixable=False
                 ))
 

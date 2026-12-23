@@ -238,6 +238,7 @@ class TestNetworkOptimizer:
         sa, dns = mock_deps
         with patch('os.geteuid', return_value=0, create=True):
             opt = NetworkOptimizer(sa, dns)
+        opt._is_windows = False
 
         mock_file.return_value.__enter__ = MagicMock(return_value=MagicMock(read=MagicMock(return_value='old')))
         mock_file.return_value.__exit__ = MagicMock(return_value=False)
@@ -260,6 +261,14 @@ class TestNetworkOptimizer:
         mock_run.return_value = MagicMock(returncode=0)
         result = optimizer._optimize_dns()
         assert result.success is True
+
+    @patch('src.network_analyzer.optimizer._detect_wifi_interface', return_value='Wi-Fi')
+    @patch('src.network_analyzer.optimizer.subprocess.run')
+    def test_optimize_dns_windows_reports_failure(self, mock_run, mock_detect, optimizer):
+        """It used to claim success even when netsh was refused."""
+        optimizer._is_windows = True
+        mock_run.side_effect = subprocess.CalledProcessError(1, 'netsh')
+        assert optimizer._optimize_dns().success is False
 
     def test_get_manual_recommendations_empty(self, optimizer):
         recs = optimizer.get_manual_recommendations()

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from .security_analyzer import SecurityAnalyzer, SecurityIssue
 from .dns_analyzer import DNSAnalyzer
+from .system import text_mode
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +50,7 @@ def _detect_wifi_interface() -> Optional[str]:
         result = subprocess.run(
             ['netsh', 'wlan', 'show', 'interfaces'],
             capture_output=True,
-            text=True,
+            **text_mode(),
             timeout=5
         )
         match = re.search(r'Name\s*:\s*(.+)', result.stdout)
@@ -231,7 +232,7 @@ class NetworkOptimizer:
                      f'name={interface_name}', 'static', dns_primary],
                     capture_output=True,
                     timeout=5,
-                    check=False
+                    check=True
                 )
                 subprocess.run(
                     ['netsh', 'interface', 'ipv4', 'add', 'dns',
@@ -244,7 +245,7 @@ class NetworkOptimizer:
                 return OptimizationResult(
                     action='DNS Optimization',
                     success=True,
-                    message=f"DNS changed to {best_dns['name']} ({dns_primary}). Run as Administrator for automatic changes, or change manually in Network Settings.",
+                    message=f"DNS changed to {best_dns['name']} ({dns_primary}).",
                     requires_restart=False
                 )
             except (subprocess.SubprocessError, OSError) as e:
@@ -308,7 +309,7 @@ class NetworkOptimizer:
             result = subprocess.run(
                 ['netsh', 'interface', 'tcp', 'show', 'global'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             output = result.stdout
@@ -360,7 +361,7 @@ class NetworkOptimizer:
                 result = subprocess.run(
                     cmd,
                     capture_output=True,
-                    text=True,
+                    **text_mode(),
                     timeout=5
                 )
                 if result.returncode == 0:
@@ -476,7 +477,7 @@ class NetworkOptimizer:
                 result = subprocess.run(
                     ['ipconfig', '/flushdns'],
                     capture_output=True,
-                    text=True,
+                    **text_mode(),
                     timeout=5
                 )
                 if result.returncode == 0:
@@ -571,7 +572,7 @@ class NetworkOptimizer:
                 ['netsh', 'interface', 'ipv4', 'set', 'subinterface',
                  interface_name, f'mtu={optimal_mtu}', 'store=persistent'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             if result.returncode == 0:
@@ -604,7 +605,7 @@ class NetworkOptimizer:
             result = subprocess.run(
                 ['netsh', 'interface', 'ipv4', 'show', 'subinterfaces'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             for line in result.stdout.splitlines():
@@ -644,7 +645,7 @@ class NetworkOptimizer:
             result = subprocess.run(
                 ['ping', '-f', '-l', str(payload_size), '-n', '1', '-w', '1000', target],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             # If ping succeeds without fragmentation

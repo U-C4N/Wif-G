@@ -1,11 +1,12 @@
 import asyncio
 import socket
-import struct
 import time
 import logging
 import statistics
-from typing import Any, Dict, List, Optional, Tuple
+from typing import List, Optional
 from dataclasses import dataclass
+
+from . import icmp, speedtest
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +40,22 @@ class BandwidthResult:
     download_speed_mbps: float
     test_duration: float
     bytes_received: int
+    upload_speed_mbps: float = 0
+    idle_latency_ms: Optional[float] = None
+    loaded_latency_ms: Optional[float] = None
+    server: str = ''
+
+    @classmethod
+    def from_speed(cls, result: speedtest.SpeedResult) -> 'BandwidthResult':
+        return cls(
+            download_speed_mbps=result.download_mbps or 0,
+            test_duration=result.seconds,
+            bytes_received=result.bytes_used,
+            upload_speed_mbps=result.upload_mbps or 0,
+            idle_latency_ms=result.idle_ms,
+            loaded_latency_ms=result.loaded_ms,
+            server=result.server,
+        )
 
 
 @dataclass
@@ -93,41 +110,46 @@ class PerformanceTests:
         samples: int,
         timeout: float
     ) -> List[float]:
-        latencies = []
+        """Round trips in ms: real ping, or TCP handshakes where ping is blocked."""
+        rtts = await asyncio.to_thread(self._icmp_rtts, target, samples, 0.1, timeout)
+        if rtts:
+            return rtts
 
+        latencies = []
         for _ in range(samples):
             latency = await self._tcp_ping(target, timeout)
+            if latency is None and not latencies:
+                break  # Nothing answers; do not wait out every sample.
             if latency is not None:
                 latencies.append(latency)
             await asyncio.sleep(0.1)
-
         return latencies
 
-    async def _tcp_ping(self, target: str, timeout: float) -> Optional[float]:
-        port = 80
+    @staticmethod
+    def _icmp_rtts(target: str, count: int, interval: float, timeout: float) -> List[float]:
         try:
+            address = socket.gethostbyname(target)
+        except OSError:
+            return []
+        return icmp.ping_series(address, count, interval, int(timeout * 1000)).rtts
+
+    async def _tcp_ping(self, target: str, timeout: float) -> Optional[float]:
+        # 443 first: public DNS servers silently drop port 80, which cost a full timeout.
+        for port in (443, 80):
             start = time.perf_counter()
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(target, port),
-                timeout=timeout
-            )
-            end = time.perf_counter()
-            writer.close()
-            await writer.wait_closed()
-            return (end - start) * 1000
-        except (socket.error, asyncio.TimeoutError, OSError, ConnectionRefusedError):
             try:
-                start = time.perf_counter()
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(target, 443),
-                    timeout=timeout
-                )
-                end = time.perf_counter()
-                writer.close()
+                _, writer = await asyncio.wait_for(
+                    asyncio.open_connection(target, port), timeout=timeout)
+            except (OSError, asyncio.TimeoutError):
+                continue
+            elapsed = (time.perf_counter() - start) * 1000
+            writer.close()
+            try:
                 await writer.wait_closed()
-                return (end - start) * 1000
-            except (socket.error, asyncio.TimeoutError, OSError, ConnectionRefusedError):
-                return None
+            except OSError:
+                pass  # The handshake was measured; how it closes is irrelevant.
+            return elapsed
+        return None
 
     async def jitter_test(
         self,
@@ -159,14 +181,10 @@ class PerformanceTests:
         probes: int = 50,
         timeout: float = 1.0
     ) -> PacketLossResult:
-        successful = 0
-
-        tasks = []
-        for _ in range(probes):
-            tasks.append(self._tcp_probe(target, timeout))
-
-        results = await asyncio.gather(*tasks)
-        successful = sum(1 for r in results if r)
+        successful = len(await asyncio.to_thread(self._icmp_rtts, target, probes, 0.05, timeout))
+        if not successful:
+            results = await asyncio.gather(*(self._tcp_probe(target, timeout) for _ in range(probes)))
+            successful = sum(1 for r in results if r)
 
         loss_pct = ((probes - successful) / probes) * 100
 
@@ -178,7 +196,7 @@ class PerformanceTests:
         )
 
     async def _tcp_probe(self, target: str, timeout: float) -> bool:
-        for port in [80, 443]:
+        for port in (443, 80):
             try:
                 reader, writer = await asyncio.wait_for(
                     asyncio.open_connection(target, port),
@@ -191,108 +209,10 @@ class PerformanceTests:
                 continue
         return False
 
-    async def bandwidth_estimate(
-        self,
-        test_duration: float = 5.0,
-        target_host: str = 'speedtest.tele2.net',
-        target_port: int = 80
-    ) -> BandwidthResult:
-        total_bytes = 0
-        start_time = time.perf_counter()
-
-        try:
-            reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(target_host, target_port),
-                timeout=5.0
-            )
-
-            request = (
-                f"GET /1MB.zip HTTP/1.1\r\n"
-                f"Host: {target_host}\r\n"
-                f"Connection: close\r\n\r\n"
-            )
-            writer.write(request.encode())
-            await writer.drain()
-
-            while True:
-                elapsed = time.perf_counter() - start_time
-                if elapsed >= test_duration:
-                    break
-
-                try:
-                    chunk = await asyncio.wait_for(
-                        reader.read(65536),
-                        timeout=1.0
-                    )
-                    if not chunk:
-                        break
-                    total_bytes += len(chunk)
-                except asyncio.TimeoutError:
-                    break
-
-            writer.close()
-            await writer.wait_closed()
-
-        except (socket.error, asyncio.TimeoutError, OSError, ConnectionRefusedError) as e:
-            logger.debug("Primary bandwidth test failed: %s", e)
-            total_bytes = await self._fallback_bandwidth_test(test_duration)
-
-        end_time = time.perf_counter()
-        actual_duration = end_time - start_time
-
-        if actual_duration > 0 and total_bytes > 0:
-            speed_bps = (total_bytes * 8) / actual_duration
-            speed_mbps = speed_bps / 1_000_000
-        else:
-            speed_mbps = 0
-
-        return BandwidthResult(
-            download_speed_mbps=round(speed_mbps, 2),
-            test_duration=round(actual_duration, 2),
-            bytes_received=total_bytes
-        )
-
-    async def _fallback_bandwidth_test(self, test_duration: float) -> int:
-        total_bytes = 0
-        start_time = time.perf_counter()
-
-        targets = [
-            ('google.com', 80),
-            ('cloudflare.com', 80),
-        ]
-
-        for host, port in targets:
-            try:
-                reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(host, port),
-                    timeout=3.0
-                )
-
-                request = f"GET / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
-                writer.write(request.encode())
-                await writer.drain()
-
-                while time.perf_counter() - start_time < test_duration:
-                    try:
-                        chunk = await asyncio.wait_for(
-                            reader.read(32768),
-                            timeout=1.0
-                        )
-                        if not chunk:
-                            break
-                        total_bytes += len(chunk)
-                    except asyncio.TimeoutError:
-                        break
-
-                writer.close()
-                await writer.wait_closed()
-                break
-
-            except (socket.error, asyncio.TimeoutError, OSError, ConnectionRefusedError) as e:
-                logger.debug("Fallback bandwidth test failed for %s: %s", host, e)
-                continue
-
-        return total_bytes
+    async def bandwidth_estimate(self, test_duration: float = speedtest.DEFAULT_SECONDS) -> BandwidthResult:
+        """Download and upload speed. Zero means the test server was unreachable."""
+        return BandwidthResult.from_speed(
+            await asyncio.to_thread(speedtest.run_speed_test, test_duration))
 
     async def traceroute_lite(
         self,
@@ -300,115 +220,18 @@ class PerformanceTests:
         max_hops: int = 15,
         timeout: float = 2.0
     ) -> List[TracerouteHop]:
+        try:
+            address = await asyncio.to_thread(socket.gethostbyname, target)
+        except OSError:
+            return []
+
         hops = []
-
-        try:
-            target_ip = socket.gethostbyname(target)
-        except socket.gaierror:
-            return hops
-
         for ttl in range(1, max_hops + 1):
-            hop_result = await self._probe_ttl(target_ip, ttl, timeout)
-            hops.append(TracerouteHop(
-                hop_number=ttl,
-                ip=hop_result.get('ip'),
-                latency=hop_result.get('latency'),
-                hostname=hop_result.get('hostname')
-            ))
-
-            if hop_result.get('ip') == target_ip:
+            reply = await asyncio.to_thread(icmp.ping, address, int(timeout * 1000), 32, False, ttl)
+            hops.append(TracerouteHop(ttl, reply.address, reply.rtt_ms, None))
+            if reply.ok:
                 break
-
         return hops
-
-    async def _probe_ttl(
-        self,
-        target: str,
-        ttl: int,
-        timeout: float
-    ) -> Dict[str, Any]:
-        result: Dict[str, Any] = {'ip': None, 'latency': None, 'hostname': None}
-
-        try:
-            loop = asyncio.get_running_loop()
-            probe_result = await asyncio.wait_for(
-                loop.run_in_executor(None, self._sync_ttl_probe, target, ttl),
-                timeout=timeout
-            )
-            return probe_result
-        except asyncio.TimeoutError:
-            return result
-        except Exception:
-            return result
-
-    def _sync_ttl_probe(self, target: str, ttl: int) -> Dict[str, Any]:
-        result: Dict[str, Any] = {'ip': None, 'latency': None, 'hostname': None}
-
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
-            sock.settimeout(1.5)
-
-            dest_port = 33434 + ttl
-
-            start = time.perf_counter()
-            sock.sendto(b'', (target, dest_port))
-
-            try:
-                recv_sock = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
-                recv_sock.settimeout(1.5)
-
-                data, addr = recv_sock.recvfrom(512)
-                end = time.perf_counter()
-
-                result['ip'] = addr[0]
-                result['latency'] = round((end - start) * 1000, 2)
-
-                try:
-                    hostname = socket.gethostbyaddr(addr[0])[0]
-                    result['hostname'] = hostname
-                except (socket.herror, socket.gaierror):
-                    pass
-
-                recv_sock.close()
-            except socket.timeout:
-                pass
-            except PermissionError:
-                result = self._tcp_ttl_probe(target, ttl)
-
-            sock.close()
-
-        except (socket.error, OSError) as e:
-            logger.debug("TTL probe failed for ttl=%d: %s", ttl, e)
-            result = self._tcp_ttl_probe(target, ttl)
-
-        return result
-
-    def _tcp_ttl_probe(self, target: str, ttl: int) -> Dict[str, Any]:
-        result: Dict[str, Any] = {'ip': None, 'latency': None, 'hostname': None}
-
-        try:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_TTL, ttl)
-            sock.settimeout(1.0)
-
-            start = time.perf_counter()
-            try:
-                sock.connect((target, 80))
-                end = time.perf_counter()
-                result['ip'] = target
-                result['latency'] = round((end - start) * 1000, 2)
-            except socket.timeout:
-                pass
-            except socket.error as e:
-                if ttl > 10:
-                    result['ip'] = target
-
-            sock.close()
-        except (socket.error, PermissionError) as e:
-            logger.debug("TCP TTL probe failed for ttl=%d: %s", ttl, e)
-
-        return result
 
     def run_latency_test(
         self,
@@ -433,7 +256,7 @@ class PerformanceTests:
 
     def run_bandwidth_estimate(
         self,
-        test_duration: float = 5.0
+        test_duration: float = speedtest.DEFAULT_SECONDS
     ) -> BandwidthResult:
         return asyncio.run(self.bandwidth_estimate(test_duration))
 

@@ -1,15 +1,18 @@
 import subprocess
 import socket
 import re
+import statistics
 import struct
 import random
 import time
 import logging
 import platform
 import concurrent.futures
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional
 from dataclasses import dataclass
 
+from .i18n import t
+from .system import text_mode
 
 logger = logging.getLogger(__name__)
 
@@ -21,6 +24,63 @@ def validate_ip(ip: str) -> bool:
     if not match:
         return False
     return all(0 <= int(g) <= 255 for g in match.groups())
+
+
+def build_dns_query(domain: str, transaction_id: int) -> bytes:
+    """A records query with recursion desired."""
+    header = struct.pack('>HHHHHH', transaction_id, 0x0100, 1, 0, 0, 0)
+    name = b''.join(bytes([len(part)]) + part.encode() for part in domain.split('.'))
+    return header + name + b'\x00' + struct.pack('>HH', 1, 1)
+
+
+def query_dns(server: str, domain: str, timeout: float = 2.0) -> Optional[float]:
+    """Milliseconds until server resolved domain, or None if it did not."""
+    transaction_id = random.randint(0, 0xFFFF)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout)
+        start = time.perf_counter()
+        try:
+            sock.sendto(build_dns_query(domain, transaction_id), (server, 53))
+            reply = sock.recv(2048)
+        except OSError as e:
+            logger.debug("DNS query to %s failed: %s", server, e)
+            return None
+        elapsed = (time.perf_counter() - start) * 1000
+    if len(reply) < 12:
+        return None
+    reply_id, flags, _, answers = struct.unpack('>HHHH', reply[:8])
+    if reply_id != transaction_id or flags & 0x000F or not answers:
+        return None
+    return round(elapsed, 2)
+
+
+@dataclass
+class DNSBenchmark:
+    ip: str
+    name: str
+    median_ms: Optional[float]
+    failed: int
+    queries: int
+
+
+BENCHMARK_DOMAINS = ['google.com', 'youtube.com', 'instagram.com', 'wikipedia.org',
+                     'github.com', 'amazon.com', 'whatsapp.com', 'microsoft.com']
+
+
+def benchmark_dns(servers: Dict[str, str], rounds: int = 2,
+                  timeout: float = 1.0) -> List[DNSBenchmark]:
+    """Measure each server (ip -> name) with popular domains, fastest first."""
+    def measure(ip: str) -> DNSBenchmark:
+        times = [query_dns(ip, domain, timeout)
+                 for _ in range(rounds) for domain in BENCHMARK_DOMAINS]
+        answered = [ms for ms in times if ms is not None]
+        return DNSBenchmark(ip, servers[ip],
+                            round(statistics.median(answered), 1) if answered else None,
+                            len(times) - len(answered), len(times))
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(servers) or 1) as pool:
+        results = list(pool.map(measure, servers))
+    return sorted(results, key=lambda r: (r.median_ms is None, r.failed, r.median_ms))
 
 
 @dataclass
@@ -52,13 +112,15 @@ class DNSAnalyzer:
         {'ip': '9.9.9.9', 'name': 'Quad9', 'description': 'Security-focused, blocks malicious sites'},
     ]
 
-    def __init__(self):
+    def __init__(self, timeout: float = 2.0):
+        self._timeout = timeout
         self._current_dns: List[DNSServer] = []
         self._dns_leaks: List[str] = []
         self._dns_cache: Dict[str, Optional[float]] = {}
         self._is_windows = platform.system() == 'Windows'
 
     def analyze(self) -> None:
+        self.clear_cache()
         self._scan_current_dns()
         self._check_dns_security()
 
@@ -73,7 +135,7 @@ class DNSAnalyzer:
                 dns_ip = future_to_dns[future]
                 provider, is_public = self.KNOWN_DNS_PROVIDERS.get(
                     dns_ip,
-                    ('ISP/Unknown', False)
+                    (t('ISP/Unknown'), False)
                 )
                 response_time = future.result()
 
@@ -106,7 +168,7 @@ class DNSAnalyzer:
                 result = subprocess.run(
                     ['nmcli', 'dev', 'show'],
                     capture_output=True,
-                    text=True,
+                    **text_mode(),
                     timeout=5
                 )
                 for line in result.stdout.split('\n'):
@@ -126,7 +188,7 @@ class DNSAnalyzer:
             result = subprocess.run(
                 ['netsh', 'interface', 'ipv4', 'show', 'dnsservers'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             for line in result.stdout.split('\n'):
@@ -143,7 +205,7 @@ class DNSAnalyzer:
                 result = subprocess.run(
                     ['nslookup', 'localhost'],
                     capture_output=True,
-                    text=True,
+                    **text_mode(),
                     timeout=5
                 )
                 match = re.search(r'Address:\s*(\d+\.\d+\.\d+\.\d+)', result.stdout)
@@ -166,51 +228,21 @@ class DNSAnalyzer:
             logger.warning("Invalid DNS IP: %s", dns_ip)
             return None
 
-        sock = None
-        try:
-            query = self._build_dns_query('google.com')
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.settimeout(2)
-
-            start = time.time()
-            sock.sendto(query, (dns_ip, 53))
-            sock.recvfrom(512)
-            end = time.time()
-
-            return round((end - start) * 1000, 2)
-        except (socket.error, OSError) as e:
-            logger.debug("DNS response measurement failed for %s: %s", dns_ip, e)
-            return None
-        finally:
-            if sock is not None:
-                sock.close()
+        return query_dns(dns_ip, 'google.com', self._timeout)
 
     def clear_cache(self) -> None:
         self._dns_cache.clear()
 
     def _build_dns_query(self, domain: str) -> bytes:
-        transaction_id = random.randint(0, 65535)
-        flags = 0x0100
-        questions = 1
-        header = struct.pack('>HHHHHH', transaction_id, flags, questions, 0, 0, 0)
-
-        query_name = b''
-        for part in domain.split('.'):
-            query_name += bytes([len(part)]) + part.encode()
-        query_name += b'\x00'
-
-        query_type = 1
-        query_class = 1
-        question = query_name + struct.pack('>HH', query_type, query_class)
-
-        return header + question
+        return build_dns_query(domain, random.randint(0, 0xFFFF))
 
     def _check_dns_security(self) -> None:
         self._dns_leaks = []
         for dns in self._current_dns:
             if not dns.is_public_resolver:
                 self._dns_leaks.append(
-                    f"DNS server {dns.ip} ({dns.provider}) is not a known public DNS - privacy policy unknown"
+                    t('DNS server {ip} ({provider}) is not a known public DNS - privacy policy unknown',
+                      ip=dns.ip, provider=dns.provider)
                 )
 
     @property
@@ -229,16 +261,16 @@ class DNSAnalyzer:
         if not has_public_dns:
             recommendations.append({
                 'type': 'warning',
-                'message': 'You are not using a known public DNS server',
-                'suggestion': 'Consider using Cloudflare (1.1.1.1) or Google (8.8.8.8) DNS'
+                'message': t('You are not using a known public DNS server'),
+                'suggestion': t('Consider using Cloudflare (1.1.1.1) or Google (8.8.8.8) DNS')
             })
 
         slow_dns = [dns for dns in self._current_dns if dns.response_time and dns.response_time > 100]
         if slow_dns:
             recommendations.append({
                 'type': 'performance',
-                'message': 'Your DNS response time is slow',
-                'suggestion': 'Consider switching to faster DNS servers'
+                'message': t('Your DNS response time is slow'),
+                'suggestion': t('Consider switching to faster DNS servers')
             })
 
         return recommendations

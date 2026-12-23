@@ -6,12 +6,15 @@ from typing import Any, Dict, List, Optional
 from .network_scanner import NetworkScanner
 from .port_scanner import PortScanner
 from .dns_analyzer import DNSAnalyzer
-from .performance_tester import PerformanceTests
+from .performance_tester import BandwidthResult, PerformanceTests
 from .security_analyzer import SecurityAnalyzer
 from .optimizer import NetworkOptimizer
 from .config import load_config, get_nested
 from .report_exporter import ReportExporter
 from .history import ScanHistory
+from .arp_analyzer import ArpAnalyzer
+from .hardening_checker import HardeningChecker
+from .speedtest import SpeedResult
 
 logger = logging.getLogger(__name__)
 
@@ -26,10 +29,14 @@ class AnalysisResults:
         self.security: Optional[Dict[str, Any]] = None
         self.optimization_plan: Optional[List[Dict]] = None
         self.manual_recommendations: Optional[List[Dict]] = None
+        self.diagnostics: Optional[List[Dict]] = None
+        self.speed_options: Optional[List[Dict]] = None
 
 
 class NetworkAnalyzerEngine:
     """Core business logic - no UI code."""
+
+    _REPORT_KEYS = ('diagnostics', 'network', 'dns', 'ports', 'performance', 'security', 'speed_options')
 
     def __init__(self, config: Optional[Dict] = None):
         self._config = config or load_config()
@@ -40,7 +47,9 @@ class NetworkAnalyzerEngine:
         self._port_scanner.MAX_WORKERS = get_nested(
             self._config, 'port_scanner', 'max_workers', default=50
         )
-        self._dns_analyzer = DNSAnalyzer()
+        self._dns_analyzer = DNSAnalyzer(
+            timeout=get_nested(self._config, 'dns_analyzer', 'timeout', default=2.0)
+        )
         self._performance_tester: Optional[PerformanceTests] = None
         self._performance_results: Optional[Dict] = None
         self._security_analyzer: Optional[SecurityAnalyzer] = None
@@ -70,6 +79,11 @@ class NetworkAnalyzerEngine:
     @property
     def optimizer(self) -> Optional[NetworkOptimizer]:
         return self._optimizer
+
+    def forget_translated_results(self) -> None:
+        """Drop results made of sentences, after the language changed."""
+        self._results.dns = self._results.diagnostics = None
+        self._results.security = self._results.speed_options = None
 
     def scan_network(self) -> Dict[str, Any]:
         self._network_scanner.scan()
@@ -105,25 +119,29 @@ class NetworkAnalyzerEngine:
         self._results.dns = result
         return result
 
-    def run_performance_tests(self) -> Dict[str, Any]:
+    def record_speed(self, result: SpeedResult) -> None:
+        """Keep a speed test that was run on its own, so reports include it."""
+        self._results.performance = {**(self._results.performance or {}),
+                                     'bandwidth': asdict(BandwidthResult.from_speed(result))}
+
+    def run_performance_tests(self, include_speed: bool = True) -> Dict[str, Any]:
+        """Latency, jitter and loss, plus the speed test unless it is run separately."""
         gateway = self._network_scanner.gateway
         self._performance_tester = PerformanceTests(gateway=gateway)
 
         samples = get_nested(self._config, 'performance', 'latency_samples', default=10)
         jitter_samples = get_nested(self._config, 'performance', 'jitter_samples', default=20)
         probes = get_nested(self._config, 'performance', 'packet_loss_probes', default=50)
-        bw_duration = get_nested(self._config, 'performance', 'bandwidth_duration', default=5.0)
+        bw_duration = get_nested(self._config, 'performance', 'bandwidth_duration', default=10.0)
 
         latency_results = asyncio.run(self._performance_tester.latency_test(samples=samples))
         jitter_result = asyncio.run(self._performance_tester.jitter_test(samples=jitter_samples))
         packet_loss_result = asyncio.run(self._performance_tester.packet_loss_test(probes=probes))
-        bandwidth_result = asyncio.run(self._performance_tester.bandwidth_estimate(test_duration=bw_duration))
 
         self._performance_results = {
             'latency': latency_results,
             'jitter': jitter_result,
             'packet_loss': packet_loss_result,
-            'bandwidth': bandwidth_result,
         }
 
         # Serializable version
@@ -131,8 +149,12 @@ class NetworkAnalyzerEngine:
             'latency': [asdict(r) for r in latency_results],
             'jitter': asdict(jitter_result),
             'packet_loss': asdict(packet_loss_result),
-            'bandwidth': asdict(bandwidth_result),
         }
+        if include_speed:
+            result['bandwidth'] = asdict(asyncio.run(
+                self._performance_tester.bandwidth_estimate(test_duration=bw_duration)))
+        elif 'bandwidth' in (self._results.performance or {}):
+            result['bandwidth'] = self._results.performance['bandwidth']
         self._results.performance = result
         return result
 
@@ -166,7 +188,8 @@ class NetworkAnalyzerEngine:
             self._network_scanner,
             self._port_scanner,
             self._dns_analyzer,
-            self._performance_tester
+            self._performance_tester,
+            thresholds=get_nested(self._config, 'security', default={})
         )
 
         if self._performance_results:
@@ -193,6 +216,20 @@ class NetworkAnalyzerEngine:
         }
         self._results.security = result
         return result
+
+    def check_local_security(self) -> Dict[str, Any]:
+        """Checks on this PC: ARP spoofing, SMB/RDP settings, odd connections."""
+        arp = ArpAnalyzer(self._network_scanner.gateway)
+        hardening = HardeningChecker()
+        connections = self._network_scanner.get_process_connections()
+        return {
+            'arp_alerts': [asdict(a) for a in arp.detect_spoofing()],
+            'arp_entries': len(arp.arp_table),
+            'hardening': [asdict(i) for i in
+                          hardening.check_smb_security() + hardening.check_rdp_security()],
+            'connections': len(connections),
+            'suspicious': [asdict(c) for c in connections if c.suspicious],
+        }
 
     def get_optimization_plan(self) -> Dict[str, Any]:
         if self._security_analyzer is None:
@@ -237,16 +274,9 @@ class NetworkAnalyzerEngine:
 
         exporter = ReportExporter(output_dir=out_dir, filename_prefix=prefix)
 
-        if self._results.network:
-            exporter.set_data('network', self._results.network)
-        if self._results.dns:
-            exporter.set_data('dns', self._results.dns)
-        if self._results.ports:
-            exporter.set_data('ports', self._results.ports)
-        if self._results.performance:
-            exporter.set_data('performance', self._results.performance)
-        if self._results.security:
-            exporter.set_data('security', self._results.security)
+        for key in self._REPORT_KEYS:
+            if getattr(self._results, key):
+                exporter.set_data(key, getattr(self._results, key))
 
         if format == 'html':
             return exporter.export_html()
@@ -255,24 +285,20 @@ class NetworkAnalyzerEngine:
         else:
             return exporter.export_json()
 
+    def _scan_record(self) -> Dict[str, Any]:
+        """This session in the shape stored in the history database."""
+        security = self._results.security or {}
+        return {
+            'security_score': security.get('score'),
+            'total_issues': security.get('summary', {}).get('total_issues'),
+            'scan_data': {key: getattr(self._results, key) for key in self._REPORT_KEYS
+                          if getattr(self._results, key)},
+        }
+
     def save_to_history(self, db_path: Optional[str] = None) -> int:
-        history = ScanHistory(db_path)
-        score = 0
-        issues = 0
-        if self._results.security:
-            score = self._results.security.get('score', 0)
-            issues = self._results.security.get('summary', {}).get('total_issues', 0)
+        record = self._scan_record()
+        return ScanHistory(db_path).save_current_scan(
+            record['scan_data'], record['security_score'], record['total_issues'])
 
-        scan_data = {}
-        if self._results.network:
-            scan_data['network'] = self._results.network
-        if self._results.dns:
-            scan_data['dns'] = self._results.dns
-        if self._results.ports:
-            scan_data['ports'] = self._results.ports
-        if self._results.performance:
-            scan_data['performance'] = self._results.performance
-        if self._results.security:
-            scan_data['security'] = self._results.security
-
-        return history.save_current_scan(scan_data, score, issues)
+    def compare_with_last_saved(self, db_path: Optional[str] = None) -> Dict[str, Any]:
+        return ScanHistory(db_path).compare_with_latest(self._scan_record())

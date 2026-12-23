@@ -1,3 +1,4 @@
+import copy
 import os
 import logging
 from typing import Any, Dict, Optional
@@ -20,7 +21,7 @@ DEFAULT_CONFIG = {
         'latency_samples': 10,
         'jitter_samples': 20,
         'packet_loss_probes': 50,
-        'bandwidth_duration': 5.0,
+        'bandwidth_duration': 10.0,
         'timeout': 2.0,
     },
     'security': {
@@ -58,7 +59,7 @@ def _deep_merge(base: Dict, override: Dict) -> Dict:
 
 def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     """Load configuration from YAML file, falling back to defaults."""
-    config = DEFAULT_CONFIG.copy()
+    config = copy.deepcopy(DEFAULT_CONFIG)
 
     if config_path is None:
         # Look for config.yaml in current directory
@@ -67,10 +68,12 @@ def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
                 config_path = name
                 break
 
-    if config_path and os.path.exists(config_path):
+    if config_path and not os.path.exists(config_path):
+        logger.warning("Config file not found, using defaults: %s", config_path)
+    elif config_path:
         try:
             import yaml
-            with open(config_path, 'r') as f:
+            with open(config_path, 'r', encoding='utf-8') as f:
                 user_config = yaml.safe_load(f)
             if user_config and isinstance(user_config, dict):
                 config = _deep_merge(config, user_config)

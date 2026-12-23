@@ -11,7 +11,8 @@ class ScanHistory:
         self._db = ScanDatabase(db_path)
 
     def save_current_scan(self, scan_data: Dict[str, Any],
-                          security_score: int, total_issues: int) -> int:
+                          security_score: Optional[int],
+                          total_issues: Optional[int]) -> int:
         return self._db.save_scan(scan_data, security_score, total_issues)
 
     def get_comparison(self) -> Optional[Dict[str, Any]]:
@@ -39,9 +40,25 @@ class ScanHistory:
             'delta': delta,
         }
 
+    def compare_with_latest(self, current: Dict[str, Any]) -> Dict[str, Any]:
+        """Compare an unsaved scan with the newest saved one."""
+        previous = self._db.get_latest_scan()
+        return {
+            'has_previous': previous is not None,
+            'current': current,
+            'previous': previous,
+            'delta': self._calculate_delta(current, previous) if previous else None,
+        }
+
     def _calculate_delta(self, current: Dict, previous: Dict) -> Dict[str, Any]:
-        score_diff = current['security_score'] - previous['security_score']
-        issues_diff = current['total_issues'] - previous['total_issues']
+        # Scans without a security step have no score to compare.
+        def difference(key: str) -> int:
+            if current[key] is None or previous[key] is None:
+                return 0
+            return current[key] - previous[key]
+
+        score_diff = difference('security_score')
+        issues_diff = difference('total_issues')
 
         # Compare open ports
         current_ports = set()
@@ -62,8 +79,8 @@ class ScanHistory:
             'score_change': score_diff,
             'score_direction': 'improved' if score_diff > 0 else ('declined' if score_diff < 0 else 'unchanged'),
             'issues_change': issues_diff,
-            'new_open_ports': list(new_ports),
-            'newly_closed_ports': list(closed_ports),
+            'new_open_ports': sorted(new_ports),
+            'newly_closed_ports': sorted(closed_ports),
             'previous_timestamp': previous['timestamp'],
         }
 

@@ -5,6 +5,8 @@ import concurrent.futures
 from typing import Dict, List, Optional, Tuple
 from dataclasses import dataclass
 
+from .i18n import mark, t
+
 logger = logging.getLogger(__name__)
 
 
@@ -48,31 +50,31 @@ class PortScanner:
     CRITICAL_PORTS = [22, 23, 80, 443, 445, 3389]
 
     COMMON_PORTS = {
-        20: ('FTP Data', 'medium', 'File Transfer Protocol data'),
-        21: ('FTP', 'high', 'File Transfer Protocol - often attacked'),
-        22: ('SSH', 'low', 'Secure Shell - generally safe if updated'),
-        23: ('Telnet', 'critical', 'Unencrypted remote access - very dangerous'),
-        25: ('SMTP', 'medium', 'Mail server - can be abused for spam'),
-        53: ('DNS', 'low', 'Domain Name System'),
-        80: ('HTTP', 'medium', 'Web server - unencrypted'),
-        110: ('POP3', 'medium', 'Email retrieval - often unencrypted'),
-        135: ('RPC', 'high', 'Windows RPC - frequently targeted'),
-        139: ('NetBIOS', 'high', 'Windows file sharing - security risk'),
-        143: ('IMAP', 'medium', 'Email access protocol'),
-        443: ('HTTPS', 'low', 'Secure web server'),
-        445: ('SMB', 'critical', 'Windows file sharing - major attack vector'),
-        993: ('IMAPS', 'low', 'Secure IMAP'),
-        995: ('POP3S', 'low', 'Secure POP3'),
-        1433: ('MSSQL', 'high', 'Microsoft SQL Server'),
-        1434: ('MSSQL Browser', 'high', 'SQL Server Browser'),
-        3306: ('MySQL', 'high', 'MySQL Database - should not be exposed'),
-        3389: ('RDP', 'critical', 'Remote Desktop - major security risk'),
-        5432: ('PostgreSQL', 'high', 'PostgreSQL Database'),
-        5900: ('VNC', 'high', 'Virtual Network Computing'),
-        6379: ('Redis', 'high', 'Redis Database - often unsecured'),
-        8080: ('HTTP-Alt', 'medium', 'Alternative HTTP port'),
-        8443: ('HTTPS-Alt', 'low', 'Alternative HTTPS port'),
-        27017: ('MongoDB', 'high', 'MongoDB - often misconfigured'),
+        20: ('FTP Data', 'medium', mark('File Transfer Protocol data')),
+        21: ('FTP', 'high', mark('File Transfer Protocol - often attacked')),
+        22: ('SSH', 'low', mark('Secure Shell - generally safe if updated')),
+        23: ('Telnet', 'critical', mark('Unencrypted remote access - very dangerous')),
+        25: ('SMTP', 'medium', mark('Mail server - can be abused for spam')),
+        53: ('DNS', 'low', mark('Domain Name System')),
+        80: ('HTTP', 'medium', mark('Web server - unencrypted')),
+        110: ('POP3', 'medium', mark('Email retrieval - often unencrypted')),
+        135: ('RPC', 'high', mark('Windows RPC - frequently targeted')),
+        139: ('NetBIOS', 'high', mark('Windows file sharing - security risk')),
+        143: ('IMAP', 'medium', mark('Email access protocol')),
+        443: ('HTTPS', 'low', mark('Secure web server')),
+        445: ('SMB', 'critical', mark('Windows file sharing - major attack vector')),
+        993: ('IMAPS', 'low', mark('Secure IMAP')),
+        995: ('POP3S', 'low', mark('Secure POP3')),
+        1433: ('MSSQL', 'high', mark('Microsoft SQL Server')),
+        1434: ('MSSQL Browser', 'high', mark('SQL Server Browser')),
+        3306: ('MySQL', 'high', mark('MySQL Database - should not be exposed')),
+        3389: ('RDP', 'critical', mark('Remote Desktop - major security risk')),
+        5432: ('PostgreSQL', 'high', mark('PostgreSQL Database')),
+        5900: ('VNC', 'high', mark('Virtual Network Computing')),
+        6379: ('Redis', 'high', mark('Redis Database - often unsecured')),
+        8080: ('HTTP-Alt', 'medium', mark('Alternative HTTP port')),
+        8443: ('HTTPS-Alt', 'low', mark('Alternative HTTPS port')),
+        27017: ('MongoDB', 'high', mark('MongoDB - often misconfigured')),
     }
 
     DANGEROUS_PORTS = [23, 135, 139, 445, 3389, 1433, 3306, 5432, 27017, 6379]
@@ -111,14 +113,14 @@ class PortScanner:
             if result == 0:
                 service, risk, desc = self.COMMON_PORTS.get(
                     port,
-                    ('Unknown', 'medium', 'Unknown service')
+                    ('Unknown', 'medium', mark('Unknown service'))
                 )
                 return PortInfo(
                     port=port,
                     state='open',
                     service=service,
                     risk_level=risk,
-                    description=desc
+                    description=t(desc)
                 )
         except socket.error as e:
             logger.debug("Error checking port %d: %s", port, e)
@@ -193,18 +195,18 @@ class PortScanner:
 
     def get_recommendation(self, port_info: PortInfo) -> str:
         recommendations = {
-            23: 'Stop using Telnet, use SSH instead',
-            135: 'Disable RPC service or block it with firewall',
-            139: 'Disable NetBIOS service',
-            445: 'Close SMB port to external access',
-            3389: 'Use VPN instead of RDP or change the port number',
-            1433: 'Close SQL Server to external access',
-            3306: 'Bind MySQL to localhost only',
-            5432: 'Open PostgreSQL only to trusted IPs',
-            6379: 'Protect Redis with password and close external access',
-            27017: 'Enable MongoDB authentication',
+            23: t('Stop using Telnet, use SSH instead'),
+            135: t('Disable RPC service or block it with firewall'),
+            139: t('Disable NetBIOS service'),
+            445: t('Close SMB port to external access'),
+            3389: t('Use VPN instead of RDP or change the port number'),
+            1433: t('Close SQL Server to external access'),
+            3306: t('Bind MySQL to localhost only'),
+            5432: t('Open PostgreSQL only to trusted IPs'),
+            6379: t('Protect Redis with password and close external access'),
+            27017: t('Enable MongoDB authentication'),
         }
         return recommendations.get(
             port_info.port,
-            f'Review {port_info.service} service and close it if not needed'
+            t('Review {service} service and close it if not needed', service=port_info.service)
         )

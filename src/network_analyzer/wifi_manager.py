@@ -6,6 +6,8 @@ from typing import Dict, List, Optional
 from dataclasses import dataclass
 from enum import Enum
 
+from .system import text_mode
+
 logger = logging.getLogger(__name__)
 
 
@@ -72,7 +74,7 @@ class WiFiProfileManager:
             result = subprocess.run(
                 ['netsh', 'wlan', 'show', 'profiles'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=10
             )
             names = []
@@ -103,7 +105,7 @@ class WiFiProfileManager:
                 ['netsh', 'wlan', 'show', 'profile',
                  f'name={sanitized}', 'key=clear'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             output = result.stdout
@@ -200,7 +202,7 @@ class WiFiProfileManager:
             result = subprocess.run(
                 ['netsh', 'wlan', 'delete', 'profile', f'name={sanitized}'],
                 capture_output=True,
-                text=True,
+                **text_mode(),
                 timeout=5
             )
             if result.returncode == 0:

@@ -1,852 +1,451 @@
-import sys
+"""Terminal output: every table, panel and live view, built with rich."""
 import os
-import logging
+import time
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .app import NetworkAnalyzerEngine, AnalysisResults
-from .history import ScanHistory
+from rich import box
+from rich.align import Align
+from rich.console import Console, Group
+from rich.live import Live
+from rich.markup import escape
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.spinner import Spinner
+from rich.table import Table
+from rich.text import Text
 
-logger = logging.getLogger(__name__)
+from . import diagnostics, speed_optimizer
+from .app import NetworkAnalyzerEngine
+from .findings import CRITICAL, INFO, OK, WARNING, Finding
+from .i18n import t
+from .report_content import VERSION
+from .speedtest import SpeedResult
 
-# Try to use rich; fall back to colorama if not available
-try:
-    from rich.console import Console
-    from rich.table import Table
-    from rich.panel import Panel
-    from rich.text import Text
-    from rich.columns import Columns
-    from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn
-    from rich.rule import Rule
-    from rich.align import Align
-    from rich import box
-    HAS_RICH = True
-except ImportError:
-    HAS_RICH = False
+LOG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'logs')
 
-from colorama import init, Fore, Back, Style
+# Symbols that the classic console font also has, unlike emoji and check marks.
+_MARKS = {OK: ('√', 'green'), INFO: ('•', 'cyan'), WARNING: ('▲', 'yellow'), CRITICAL: ('×', 'bold red')}
+_RISK_STYLES = {'low': 'green', 'medium': 'yellow', 'high': 'red', 'critical': 'bold red'}
+_BAR_WIDTH = 30
 
-init(autoreset=True)
+_LOGO = (
+    '██╗    ██╗██╗███████╗       ██████╗ ',
+    '██║    ██║██║██╔════╝      ██╔════╝ ',
+    '██║ █╗ ██║██║█████╗  █████╗██║  ███╗',
+    '██║███╗██║██║██╔══╝  ╚════╝██║   ██║',
+    '╚███╔███╔╝██║██║           ╚██████╔╝',
+    ' ╚══╝╚══╝ ╚═╝╚═╝            ╚═════╝ ',
+)
+_LOGO_COLORS = ('#00d7ff', '#00c3ff', '#00afff', '#2f97ff', '#5f7fff', '#8767ff')
+
+
+def _bar(fraction: float, style: str, width: int = _BAR_WIDTH) -> Text:
+    filled = round(max(0.0, min(1.0, fraction)) * width)
+    return Text.assemble(('█' * filled, style), ('░' * (width - filled), 'grey37'))
+
+
+def _by_limit(value: float, good: float, fair: float) -> str:
+    return 'green' if value <= good else ('yellow' if value <= fair else 'red')
+
+
+def _signal_style(dbm: int) -> Tuple[str, str]:
+    if dbm >= -60:
+        return 'green', t('excellent')
+    if dbm >= -70:
+        return 'yellow', t('good')
+    return 'red', t('weak')
 
 
 class NetworkAnalyzerCLI:
-    """UI layer - handles all terminal output and user interaction.
+    """UI layer - handles all terminal output."""
 
-    Uses `rich` library for enhanced TUI when available,
-    falls back to colorama-based output otherwise.
-    """
-
-    def __init__(self, engine: NetworkAnalyzerEngine):
+    def __init__(self, engine: NetworkAnalyzerEngine, console: Optional[Console] = None):
         self._engine = engine
-        if HAS_RICH:
-            self._console = Console()
-        else:
-            self._console = None
+        self.console = console or Console(highlight=False)
 
-    # ------------------------------------------------------------------ #
-    #  Banner
-    # ------------------------------------------------------------------ #
-    def print_banner(self) -> None:
-        if HAS_RICH:
-            banner_text = Text()
-            banner_text.append(
-                "    _   _      _                      _\n"
-                "   | \\ | | ___| |___      _____  _ __| | __\n"
-                "   |  \\| |/ _ \\ __\\ \\ /\\ / / _ \\| '__| |/ /\n"
-                "   | |\\  |  __/ |_ \\ V  V / (_) | |  |   <\n"
-                "   |_| \\_|\\___|\\__| \\_/\\_/ \\___/|_|  |_|\\_\\\n"
-                "        / \\   _ __   __ _| |_   _ _______ _ __\n"
-                "       / _ \\ | '_ \\ / _` | | | | |_  / _ \\ '__|\n"
-                "      / ___ \\| | | | (_| | | |_| |/ /  __/ |\n"
-                "     /_/   \\_\\_| |_|\\__,_|_|\\__, /___\\___|_|\n"
-                "                            |___/\n",
-                style="bold white"
-            )
-            banner_text.append(
-                "   Network Security Analysis and Optimization Tool v2.0",
-                style="bold yellow"
-            )
-            panel = Panel(
-                Align.center(banner_text),
-                border_style="cyan",
-                padding=(1, 2),
-            )
-            self._console.print(panel)
-        else:
-            banner = f"""
-{Fore.CYAN}{'=' * 62}
-{Fore.WHITE}{Style.BRIGHT}
-    _   _      _                      _
-   | \\ | | ___| |___      _____  _ __| | __
-   |  \\| |/ _ \\ __\\ \\ /\\ / / _ \\| '__| |/ /
-   | |\\  |  __/ |_ \\ V  V / (_) | |  |   <
-   |_| \\_|\\___|\\__| \\_/\\_/ \\___/|_|  |_|\\_\\
-        / \\   _ __   __ _| |_   _ _______ _ __
-       / _ \\ | '_ \\ / _` | | | | |_  / _ \\ '__|
-      / ___ \\| | | | (_| | | |_| |/ /  __/ |
-     /_/   \\_\\_| |_|\\__,_|_|\\__, /___\\___|_|
-                            |___/
+    # -- general ---------------------------------------------------------- #
+    def print_banner(self, status: Optional[Text] = None) -> None:
+        logo = Text('\n').join(Text(line, style=color) for line, color in zip(_LOGO, _LOGO_COLORS))
+        subtitle = Text(t('Network diagnosis, speed and security tool')
+                        + f'  v{VERSION}', style='grey70')
+        parts = [Align.center(logo), Text(), Align.center(subtitle)]
+        if status:
+            parts += [Text(), Align.center(status)]
+        self.console.print(Panel(Group(*parts), box=box.ROUNDED, border_style='#2f97ff', padding=(1, 2)))
 
-{Fore.YELLOW}   Network Security Analysis and Optimization Tool v2.0
-{Fore.CYAN}{'=' * 62}
-"""
-            print(banner)
-
-    # ------------------------------------------------------------------ #
-    #  Helpers
-    # ------------------------------------------------------------------ #
     def print_section(self, title: str) -> None:
-        if HAS_RICH:
-            self._console.print()
-            self._console.print(Rule(title, style="cyan"))
-        else:
-            print(f"\n{Fore.CYAN}{'=' * 60}")
-            print(f"{Fore.WHITE}{Style.BRIGHT}  {title}")
-            print(f"{Fore.CYAN}{'=' * 60}")
+        self.console.print()
+        self.console.print(Rule(f'[bold]{title}[/bold]', style='#2f97ff', align='left'))
 
-    def print_loading(self, message: str) -> None:
-        if HAS_RICH:
-            self._console.print(f"[yellow][*] {message}...[/yellow]", end="")
-        else:
-            print(f"{Fore.YELLOW}[*] {message}...", end='', flush=True)
+    def working(self, message: str):
+        """Spinner shown while a blocking call runs."""
+        return self.console.status(f'[cyan]{escape(message)}...[/cyan]', spinner='line')
 
-    def print_done(self) -> None:
-        if HAS_RICH:
-            self._console.print(" [bold green][DONE][/bold green]")
-        else:
-            print(f" {Fore.GREEN}[DONE]")
-
-    def print_info(self, key: str, value: str) -> None:
-        if HAS_RICH:
-            self._console.print(f"  [white]{key}:[/white] [green]{value}[/green]")
-        else:
-            print(f"  {Fore.WHITE}{key}: {Fore.GREEN}{value}")
+    def print_info(self, message: str) -> None:
+        self._mark(INFO, message)
 
     def print_warning(self, message: str) -> None:
-        if HAS_RICH:
-            self._console.print(f"  [yellow][!] {message}[/yellow]")
-        else:
-            print(f"  {Fore.YELLOW}[!] {message}")
+        self._mark(WARNING, message)
 
     def print_danger(self, message: str) -> None:
-        if HAS_RICH:
-            self._console.print(f"  [bold red][!!!] {message}[/bold red]")
-        else:
-            print(f"  {Fore.RED}[!!!] {message}")
+        self._mark(CRITICAL, message)
 
     def print_success(self, message: str) -> None:
-        if HAS_RICH:
-            self._console.print(f"  [green][+] {message}[/green]")
-        else:
-            print(f"  {Fore.GREEN}[+] {message}")
+        self._mark(OK, message)
 
-    def _format_bytes(self, bytes_val: float) -> str:
-        for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
-            if bytes_val < 1024:
-                return f"{bytes_val:.2f} {unit}"
-            bytes_val /= 1024
-        return f"{bytes_val:.2f} PB"
+    def _mark(self, severity: str, message: str) -> None:
+        mark, style = _MARKS[severity]
+        self.console.print(Text.assemble((f' {mark} ', style), message))
 
-    # ------------------------------------------------------------------ #
-    #  Progress context manager for rich progress bars
-    # ------------------------------------------------------------------ #
-    def create_progress(self):
-        """Return a rich Progress context manager, or None if rich is unavailable."""
-        if HAS_RICH:
-            return Progress(
-                SpinnerColumn(),
-                TextColumn("[bold cyan]{task.description}"),
-                BarColumn(bar_width=30),
-                TextColumn("[bold green]{task.percentage:>3.0f}%"),
-                console=self._console,
-            )
-        return None
+    def _table(self, *columns: str, title: Optional[str] = None) -> Table:
+        table = Table(title=title, box=box.SIMPLE_HEAD, header_style='bold cyan', title_justify='left',
+                      title_style='bold', pad_edge=False)
+        for column in columns:
+            table.add_column(column)
+        return table
 
-    # ------------------------------------------------------------------ #
-    #  Network display
-    # ------------------------------------------------------------------ #
-    def display_network(self, data: Dict) -> None:
-        self.print_section("NETWORK INFORMATION")
+    @staticmethod
+    def _format_bytes(value: float) -> str:
+        for unit in ('B', 'KB', 'MB', 'GB', 'TB'):
+            if value < 1024:
+                return f'{value:.1f} {unit}'
+            value /= 1024
+        return f'{value:.1f} PB'
 
-        ssid = data.get('ssid') or "Unknown"
+    # -- diagnosis -------------------------------------------------------- #
+    def run_diagnostics(self, runner: diagnostics.NetworkDiagnostics) -> List[Finding]:
+        """Show the check list filling up live, then the conclusion."""
+        labels = [label for label, _ in runner.steps()]
+        done: Dict[int, Tuple[List[Finding], float]] = {}
+        spinner = Spinner('line', style='cyan')
 
-        if HAS_RICH:
-            # Network info panel
-            info_lines = []
-            info_lines.append(f"[white]WiFi SSID:[/white] [green]{ssid}[/green]")
-
-            signal = data.get('signal_strength')
-            if signal:
-                if signal > -50:
-                    color, label = "green", "Excellent"
-                elif signal > -70:
-                    color, label = "yellow", "Good"
+        def view() -> Table:
+            table = Table(box=None, show_header=False, padding=(0, 1), expand=True)
+            table.add_column(width=1)
+            table.add_column(no_wrap=True)
+            table.add_column(ratio=1, overflow='ellipsis', no_wrap=True)
+            table.add_column(justify='right', style='grey50', width=6, no_wrap=True)
+            for index, label in enumerate(labels):
+                if index in done:
+                    found, seconds = done[index]
+                    worst = min((f.severity for f in found), key=diagnostics.SEVERITY_ORDER.get, default=None)
+                    if worst is None:
+                        table.add_row('-', Text(label, 'grey50'), Text(t('skipped'), 'grey50'), '')
+                        continue
+                    mark, style = _MARKS[worst]
+                    headline = next(f for f in found if f.severity == worst)
+                    more = f'  (+{len(found) - 1})' if len(found) > 1 else ''
+                    table.add_row(Text(mark, style), label,
+                                  Text(headline.title + more, 'grey70' if worst in (OK, INFO) else style),
+                                  f'{seconds:.1f} s')
+                elif index == len(done):
+                    table.add_row(spinner, Text(label, 'bold cyan'), '', '')
                 else:
-                    color, label = "red", "Weak"
-                info_lines.append(
-                    f"[white]Signal Strength:[/white] [{color}]{signal} dBm ({label})[/{color}]"
-                )
+                    table.add_row('', Text(label, 'grey50'), '', '')
+            return table
 
-            info_lines.append(f"[white]Local IP:[/white] [green]{data.get('local_ip') or 'Unknown'}[/green]")
-            info_lines.append(f"[white]Gateway:[/white] [green]{data.get('gateway') or 'Unknown'}[/green]")
+        findings: List[Finding] = []
+        with Live(view(), console=self.console, refresh_per_second=10) as live:
+            started = time.perf_counter()
+            for index, _, found in runner.run():
+                done[index] = (found, time.perf_counter() - started)
+                findings += found
+                started = time.perf_counter()
+                live.update(view())
+        self.display_findings(findings)
+        return findings
 
-            self._console.print(Panel(
-                "\n".join(info_lines),
-                title="Connection",
-                border_style="cyan",
-                padding=(0, 2),
-            ))
+    def display_findings(self, findings: List[Finding]) -> None:
+        severity, text = diagnostics.verdict(findings)
+        mark, style = _MARKS[severity]
+        self.console.print()
+        self.console.print(Panel(Text(f'{mark}  {text}', style=style, justify='center'),
+                                 title=t('RESULT'), border_style=style, box=box.HEAVY, padding=(1, 2)))
+        for finding in diagnostics.problems(findings):
+            mark, style = _MARKS[finding.severity]
+            body = Text(finding.detail, 'grey70')
+            if finding.fix:
+                body.append('\n' if finding.detail else '')
+                body.append(t('Fix: '), 'bold green').append(finding.fix, 'green')
+            self.console.print(Panel(body, title=f'[{style}]{mark} {escape(finding.title)}[/{style}]',
+                                     title_align='left', border_style=style, box=box.ROUNDED, padding=(0, 2)))
+        for finding in (f for f in findings if f.severity == INFO):
+            self.print_info(finding.title + (f" - {finding.detail.splitlines()[0]}" if finding.detail else ''))
 
-            # Interfaces table
-            interfaces = data.get('interfaces', {})
-            if interfaces:
-                tbl = Table(title="Network Interfaces", box=box.ROUNDED, border_style="cyan")
-                tbl.add_column("Interface", style="cyan")
-                tbl.add_column("IP Address", style="white")
-                tbl.add_column("Netmask", style="white")
-                for iface, info in interfaces.items():
-                    tbl.add_row(iface, info['ip'], info['netmask'])
-                self._console.print(tbl)
+    # -- speed ------------------------------------------------------------ #
+    def run_speed_test(self, test: Callable[..., SpeedResult]) -> SpeedResult:
+        rates = {'download': 0.0, 'upload': 0.0}
+        progress = {'download': 0.0, 'upload': 0.0}
+        phase = ['latency']
 
-            # Stats
-            stats = data.get('stats', {})
-            if stats:
-                stats_tbl = Table(title="Network Statistics", box=box.ROUNDED, border_style="cyan")
-                stats_tbl.add_column("Metric", style="white")
-                stats_tbl.add_column("Value", style="green")
-                stats_tbl.add_row("Sent", self._format_bytes(stats.get('bytes_sent', 0)))
-                stats_tbl.add_row("Received", self._format_bytes(stats.get('bytes_recv', 0)))
-                stats_tbl.add_row("Errors In", str(stats.get('errors_in', 0)))
-                stats_tbl.add_row("Errors Out", str(stats.get('errors_out', 0)))
-                self._console.print(stats_tbl)
-        else:
-            self.print_info("WiFi SSID", ssid)
+        def view() -> Panel:
+            table = Table(box=None, show_header=False, padding=(0, 1))
+            for kind, label, style in (('download', t('Download'), 'cyan'),
+                                       ('upload', t('Upload'), 'magenta')):
+                table.add_row(Text(label, 'bold' if phase[0] == kind else 'grey50'),
+                              _bar(progress[kind], style), Text(f'{rates[kind]:8.1f} Mbps', f'bold {style}'))
+            state = t('Measuring idle latency') if phase[0] == 'latency' else ''
+            return Panel(Group(table, Text(state, 'grey50')), title=t('SPEED TEST'),
+                         border_style='#2f97ff', padding=(1, 2))
 
-            signal = data.get('signal_strength')
-            if signal:
-                if signal > -50:
-                    signal_str = f"{signal} dBm (Excellent)"
-                    color = Fore.GREEN
-                elif signal > -70:
-                    signal_str = f"{signal} dBm (Good)"
-                    color = Fore.YELLOW
-                else:
-                    signal_str = f"{signal} dBm (Weak)"
-                    color = Fore.RED
-                print(f"  {Fore.WHITE}Signal Strength: {color}{signal_str}")
+        with Live(view(), console=self.console, refresh_per_second=10) as live:
+            def on_progress(kind: str, rate: float, fraction: float) -> None:
+                if kind != phase[0] and phase[0] in progress:
+                    progress[phase[0]] = 1.0
+                phase[0] = kind
+                if kind in rates:
+                    rates[kind], progress[kind] = rate, fraction
+                live.update(view())
 
-            self.print_info("Local IP", data.get('local_ip') or "Unknown")
-            self.print_info("Gateway", data.get('gateway') or "Unknown")
+            result = test(on_progress=on_progress)
+            rates['download'], rates['upload'] = result.download_mbps or 0, result.upload_mbps or 0
+            progress.update(download=1.0, upload=1.0)
+            phase[0] = 'done'
+            live.update(view())
+        self.display_speed(result)
+        return result
 
-            interfaces = data.get('interfaces', {})
-            if interfaces:
-                print(f"\n  {Fore.WHITE}Network Interfaces:")
-                for iface, info in interfaces.items():
-                    print(f"    {Fore.CYAN}{iface}: {Fore.WHITE}{info['ip']} ({info['netmask']})")
-
-            stats = data.get('stats', {})
-            if stats:
-                print(f"\n  {Fore.WHITE}Network Statistics:")
-                print(f"    {Fore.WHITE}Sent: {Fore.GREEN}{self._format_bytes(stats.get('bytes_sent', 0))}")
-                print(f"    {Fore.WHITE}Received: {Fore.GREEN}{self._format_bytes(stats.get('bytes_recv', 0))}")
-                print(f"    {Fore.WHITE}Errors: Incoming={stats.get('errors_in', 0)}, Outgoing={stats.get('errors_out', 0)}")
-
-    # ------------------------------------------------------------------ #
-    #  DNS display
-    # ------------------------------------------------------------------ #
-    def display_dns(self, data: Dict) -> None:
-        self.print_section("DNS ANALYSIS")
-
-        if HAS_RICH:
-            tbl = Table(title="DNS Servers", box=box.ROUNDED, border_style="cyan")
-            tbl.add_column("Server IP", style="cyan")
-            tbl.add_column("Provider", style="white")
-            tbl.add_column("Type", style="white")
-            tbl.add_column("Response Time", style="white")
-
-            for dns in data.get('servers', []):
-                stype = "[green]PUBLIC DNS[/green]" if dns.get('is_public_resolver') else "[yellow]ISP/PRIVATE[/yellow]"
-                response = f"{dns.get('response_time')}ms" if dns.get('response_time') else "N/A"
-                tbl.add_row(dns['ip'], dns['provider'], stype, response)
-
-            self._console.print(tbl)
-
-            for warning in data.get('warnings', []):
-                self.print_warning(warning)
-        else:
-            print(f"\n  {Fore.WHITE}Current DNS Servers:")
-            for dns in data.get('servers', []):
-                secure_status = f"{Fore.GREEN}[PUBLIC DNS]" if dns.get('is_public_resolver') else f"{Fore.YELLOW}[ISP/PRIVATE]"
-                response = f"{dns.get('response_time')}ms" if dns.get('response_time') else "N/A"
-                print(f"    {Fore.CYAN}{dns['ip']} {Fore.WHITE}({dns['provider']}) - {secure_status} - {response}")
-
-            for warning in data.get('warnings', []):
-                self.print_warning(warning)
-
-    # ------------------------------------------------------------------ #
-    #  Performance display
-    # ------------------------------------------------------------------ #
-    def display_performance(self, data: Dict) -> None:
-        self.print_section("PERFORMANCE TESTS")
-
-        if HAS_RICH:
-            latency = data.get('latency', [])
-            if latency:
-                tbl = Table(title="Latency Results", box=box.ROUNDED, border_style="cyan")
-                tbl.add_column("Target", style="cyan")
-                tbl.add_column("Avg", style="white")
-                tbl.add_column("Min", style="white")
-                tbl.add_column("Max", style="white")
-
-                for result in latency:
-                    avg = result.get('avg_latency', -1)
-                    if avg != -1:
-                        avg_color = "green" if avg < 50 else ("yellow" if avg < 100 else "red")
-                        tbl.add_row(
-                            result['target'],
-                            f"[{avg_color}]{avg}ms[/{avg_color}]",
-                            f"{result.get('min_latency', 'N/A')}ms",
-                            f"{result.get('max_latency', 'N/A')}ms",
-                        )
-                    else:
-                        tbl.add_row(result['target'], "[red]Unreachable[/red]", "-", "-")
-
-                self._console.print(tbl)
-
-            # Jitter, packet loss, bandwidth as a summary panel
-            summary_lines = []
-            jitter = data.get('jitter', {})
-            if jitter:
-                j_val = jitter.get('jitter', -1)
-                if j_val != -1:
-                    j_color = "green" if j_val < 10 else ("yellow" if j_val < 30 else "red")
-                    summary_lines.append(f"[white]Jitter:[/white] [{j_color}]{j_val}ms[/{j_color}] (samples: {jitter.get('samples', 0)})")
-                else:
-                    summary_lines.append("[white]Jitter:[/white] [red]Could not measure[/red]")
-
-            pl = data.get('packet_loss', {})
-            if pl:
-                loss_pct = pl.get('loss_percentage', 0)
-                loss_color = "green" if loss_pct == 0 else ("yellow" if loss_pct < 2 else "red")
-                summary_lines.append(
-                    f"[white]Packet Loss:[/white] [{loss_color}]{loss_pct}%[/{loss_color}] ({pl.get('received', 0)}/{pl.get('sent', 0)} received)"
-                )
-
-            bw = data.get('bandwidth', {})
-            if bw:
-                speed = bw.get('download_speed_mbps', 0)
-                if speed > 0:
-                    speed_color = "green" if speed > 10 else ("yellow" if speed > 1 else "red")
-                    summary_lines.append(f"[white]Bandwidth:[/white] [{speed_color}]{speed:.2f} Mbps[/{speed_color}]")
-                else:
-                    summary_lines.append("[white]Bandwidth:[/white] [yellow]Could not determine[/yellow]")
-
-            if summary_lines:
-                self._console.print(Panel(
-                    "\n".join(summary_lines),
-                    title="Performance Summary",
-                    border_style="cyan",
-                    padding=(0, 2),
-                ))
-        else:
-            latency = data.get('latency', [])
-            if latency:
-                print(f"\n  {Fore.WHITE}Latency Results:")
-                print(f"  {'-' * 55}")
-                print(f"  {Fore.WHITE}{'Target':<20} {'Avg':<12} {'Min':<12} {'Max':<12}")
-                print(f"  {'-' * 55}")
-
-                for result in latency:
-                    avg = result.get('avg_latency', -1)
-                    if avg != -1:
-                        avg_color = Fore.GREEN if avg < 50 else (Fore.YELLOW if avg < 100 else Fore.RED)
-                        print(f"  {Fore.CYAN}{result['target']:<20} {avg_color}{avg:<12}ms {Fore.WHITE}{result.get('min_latency', 'N/A'):<12}ms {result.get('max_latency', 'N/A'):<12}ms")
-                    else:
-                        print(f"  {Fore.CYAN}{result['target']:<20} {Fore.RED}{'Unreachable':<12}")
-
-            jitter = data.get('jitter', {})
-            if jitter:
-                j_val = jitter.get('jitter', -1)
-                if j_val != -1:
-                    jitter_color = Fore.GREEN if j_val < 10 else (Fore.YELLOW if j_val < 30 else Fore.RED)
-                    print(f"\n  {Fore.WHITE}Jitter: {jitter_color}{j_val}ms {Fore.WHITE}(samples: {jitter.get('samples', 0)})")
-                else:
-                    print(f"\n  {Fore.WHITE}Jitter: {Fore.RED}Could not measure")
-
-            pl = data.get('packet_loss', {})
-            if pl:
-                loss_pct = pl.get('loss_percentage', 0)
-                loss_color = Fore.GREEN if loss_pct == 0 else (Fore.YELLOW if loss_pct < 2 else Fore.RED)
-                print(f"\n  {Fore.WHITE}Packet Loss: {loss_color}{loss_pct}% {Fore.WHITE}({pl.get('received', 0)}/{pl.get('sent', 0)} packets received)")
-
-            bw = data.get('bandwidth', {})
-            if bw:
-                speed = bw.get('download_speed_mbps', 0)
-                if speed > 0:
-                    speed_color = Fore.GREEN if speed > 10 else (Fore.YELLOW if speed > 1 else Fore.RED)
-                    print(f"\n  {Fore.WHITE}Bandwidth Estimate: {speed_color}{speed:.2f} Mbps")
-                else:
-                    print(f"\n  {Fore.WHITE}Bandwidth Estimate: {Fore.YELLOW}Could not determine")
-
-    # ------------------------------------------------------------------ #
-    #  Ports display
-    # ------------------------------------------------------------------ #
-    def display_ports(self, data: Dict) -> None:
-        self.print_section("PORT SCAN")
-
-        open_ports = data.get('open_ports', [])
-        if not open_ports:
-            self.print_success("No open ports found - appears secure")
+    def display_speed(self, result: SpeedResult) -> None:
+        if result.download_mbps is None and result.upload_mbps is None:
+            self.print_danger(t('The test server is unreachable, speed is unknown.'))
             return
+        table = self._table(t('Measure'), t('Value'), t('Meaning'))
 
-        if HAS_RICH:
-            tbl = Table(
-                title=f"Open Ports ({len(open_ports)} found)",
-                box=box.ROUNDED,
-                border_style="cyan",
-            )
-            tbl.add_column("Port", style="cyan")
-            tbl.add_column("Service", style="white")
-            tbl.add_column("Risk", style="white")
-            tbl.add_column("Status", style="green")
+        def number(value: Optional[float], unit: str) -> str:
+            return f'{value} {unit}' if value is not None else t('unknown')
 
-            risk_styles = {
-                'low': 'green',
-                'medium': 'yellow',
-                'high': 'red',
-                'critical': 'bold red',
-            }
-            for port_info in open_ports:
-                risk = port_info.get('risk_level', 'medium')
-                style = risk_styles.get(risk, 'white')
-                tbl.add_row(
-                    str(port_info['port']),
-                    port_info['service'],
-                    f"[{style}]{risk.upper()}[/{style}]",
-                    "OPEN",
-                )
+        down = result.download_mbps
+        uses = '' if down is None else (
+            t('several 4K streams at once') if down >= 100 else
+            t('one 4K stream') if down >= 25 else
+            t('HD streaming') if down >= 8 else t('slow for video'))
+        table.add_row(t('Download'), number(down, 'Mbps'), uses)
+        table.add_row(t('Upload'), number(result.upload_mbps, 'Mbps'), '')
+        table.add_row(t('Idle latency'), number(result.idle_ms, 'ms'), '')
+        rise = result.bufferbloat_ms
+        meaning = '' if rise is None else (
+            t('games and calls survive downloads') if rise < 30 else
+            t('games may lag during downloads') if rise < 100 else
+            t('line chokes when busy; enable QoS/SQM on the router'))
+        table.add_row(t('Latency under load'), number(result.loaded_ms, 'ms'),
+                      Text(meaning, _by_limit(rise, 30, 100) if rise is not None else ''))
+        self.console.print(table)
+        footer = [t('Data used: {size}', size=self._format_bytes(result.bytes_used))]
+        if result.server:
+            footer.insert(0, t('Measured with {server}', server=result.server))
+        self.console.print(Text(' ' + '. '.join(footer), 'grey50'))
 
-            self._console.print(tbl)
+    def display_speed_options(self, report: speed_optimizer.SpeedReport) -> None:
+        self.print_section(t('SPEED OPTIONS'))
+        self._display_dns_race(report)
+        states = {
+            speed_optimizer.RECOMMENDED: Text(t('RECOMMENDED'), 'bold yellow'),
+            speed_optimizer.OPTIONAL: Text(t('optional'), 'cyan'),
+            speed_optimizer.OPTIMAL: Text(t('√ already good'), 'green'),
+        }
+        if report.options:
+            table = self._table(t('Setting'), t('Now'), t('Target'), t('State'))
+            for option in report.options:
+                name = Text(option.title, 'bold')
+                target = option.target
+                if option.status == speed_optimizer.OPTIMAL:
+                    target = '-'
+                else:
+                    name.append(f'\n{option.why}', 'not bold grey70')
+                table.add_row(name, option.current, target, states[option.status])
+            self.console.print(table)
+        for tip in report.tips:
+            self.print_info(tip)
 
-            dangerous = data.get('dangerous_ports', [])
-            if dangerous:
-                self._console.print()
-                self._console.print(Panel(
-                    "\n".join(
-                        f"[bold red]Port {p['port']} ({p['service']}): {p['description']}[/bold red]"
-                        for p in dangerous
-                    ),
-                    title="DANGEROUS PORTS DETECTED",
-                    border_style="bold red",
-                ))
-        else:
-            print(f"\n  {Fore.WHITE}Open Ports ({len(open_ports)} found):")
-            print(f"  {'-' * 55}")
-            print(f"  {Fore.WHITE}{'Port':<8} {'Service':<15} {'Risk':<12} {'Status':<10}")
-            print(f"  {'-' * 55}")
+    def _display_dns_race(self, report: speed_optimizer.SpeedReport) -> None:
+        answered = [d.median_ms for d in report.dns if d.median_ms is not None]
+        if not answered:
+            return
+        slowest = max(answered)
+        table = self._table('DNS', 'IP', t('Response time (shorter is better)'), '')
+        for entry in report.dns:
+            if entry.median_ms is None:
+                table.add_row(entry.name, entry.ip, Text(t('no answer'), 'red'), '')
+                continue
+            lost = t(' ({count} lost)', count=entry.failed) if entry.failed else ''
+            table.add_row(entry.name, entry.ip,
+                          _bar(entry.median_ms / slowest, _by_limit(entry.median_ms, 20, 60), 24),
+                          f'{entry.median_ms} ms{lost}')
+        self.console.print(table)
 
-            for port_info in open_ports:
-                risk_color = {
-                    'low': Fore.GREEN,
-                    'medium': Fore.YELLOW,
-                    'high': Fore.RED,
-                    'critical': Fore.RED + Style.BRIGHT
-                }.get(port_info.get('risk_level', 'medium'), Fore.WHITE)
-
-                risk_display = port_info.get('risk_level', 'unknown').upper()
-                print(f"  {Fore.CYAN}{port_info['port']:<8} {Fore.WHITE}{port_info['service']:<15} {risk_color}{risk_display:<12} {Fore.GREEN}OPEN")
-
-            dangerous = data.get('dangerous_ports', [])
-            if dangerous:
-                print(f"\n  {Fore.RED}{Style.BRIGHT}DANGEROUS PORTS DETECTED!")
-                for port_info in dangerous:
-                    self.print_danger(f"Port {port_info['port']} ({port_info['service']}): {port_info['description']}")
-
-    # ------------------------------------------------------------------ #
-    #  Security display
-    # ------------------------------------------------------------------ #
-    def display_security(self, data: Dict) -> None:
-        self.print_section("SECURITY ANALYSIS")
-
-        summary = data.get('summary', {})
-        score = summary.get('security_score', 0)
-
-        if score >= 80:
-            score_label = "GOOD"
-        elif score >= 60:
-            score_label = "MODERATE"
-        elif score >= 40:
-            score_label = "LOW"
-        else:
-            score_label = "CRITICAL"
-
-        if HAS_RICH:
-            # Score gauge
-            if score >= 80:
-                score_color = "green"
-            elif score >= 60:
-                score_color = "yellow"
-            elif score >= 40:
-                score_color = "red"
-            else:
-                score_color = "bold red"
-
-            filled = int(score / 100 * 30)
-            bar = "[" + "#" * filled + "-" * (30 - filled) + "]"
-
-            score_text = Text()
-            score_text.append(f"\n  {score}/100 ", style=score_color)
-            score_text.append(f"({score_label})\n", style=score_color)
-            score_text.append(f"  {bar}\n\n", style=score_color)
-            score_text.append(f"  Total Issues: ", style="white")
-            score_text.append(f"{summary.get('total_issues', 0)}\n", style="yellow")
-            score_text.append(f"  Critical Issues: ", style="white")
-            score_text.append(f"{summary.get('critical_issues', 0)}\n", style="red")
-            score_text.append(f"  High Risk: ", style="white")
-            score_text.append(f"{summary.get('high_risk_issues', 0)}", style="red")
-
-            self._console.print(Panel(score_text, title="Security Score", border_style=score_color))
-
-            # Issues table
-            issues = data.get('issues', [])
-            if issues:
-                for issue in issues:
-                    risk = issue.get('risk_level', 'MEDIUM')
-                    risk_style = {
-                        'LOW': 'green',
-                        'MEDIUM': 'yellow',
-                        'HIGH': 'red',
-                        'CRITICAL': 'bold red',
-                    }.get(risk, 'white')
-
-                    issue_text = (
-                        f"[{risk_style}][{risk}][/{risk_style}] [white]{issue.get('title', '')}[/white]\n"
-                        f"  [cyan]Category: {issue.get('category', '')}[/cyan]\n"
-                        f"  [white]{issue.get('description', '')}[/white]\n"
-                        f"  [green]Recommendation: {issue.get('recommendation', '')}[/green]"
-                    )
-                    self._console.print(issue_text)
-                    self._console.print()
-        else:
-            if score >= 80:
-                score_color = Fore.GREEN
-            elif score >= 60:
-                score_color = Fore.YELLOW
-            elif score >= 40:
-                score_color = Fore.RED
-            else:
-                score_color = Fore.RED + Style.BRIGHT
-
-            print(f"\n  {Fore.WHITE}Security Score: {score_color}{score}/100 ({score_label})")
-            print(f"  {Fore.WHITE}Total Issues: {Fore.YELLOW}{summary.get('total_issues', 0)}")
-            print(f"  {Fore.WHITE}Critical Issues: {Fore.RED}{summary.get('critical_issues', 0)}")
-            print(f"  {Fore.WHITE}High Risk: {Fore.RED}{summary.get('high_risk_issues', 0)}")
-
-            issues = data.get('issues', [])
-            if issues:
-                print(f"\n  {Fore.WHITE}Detected Issues:")
-                print(f"  {'-' * 55}")
-
-                for issue in issues:
-                    risk = issue.get('risk_level', 'MEDIUM')
-                    risk_color = {
-                        'LOW': Fore.GREEN,
-                        'MEDIUM': Fore.YELLOW,
-                        'HIGH': Fore.RED,
-                        'CRITICAL': Fore.RED + Style.BRIGHT
-                    }.get(risk, Fore.WHITE)
-
-                    print(f"\n  {risk_color}[{risk}] {Fore.WHITE}{issue.get('title', '')}")
-                    print(f"    {Fore.CYAN}Category: {issue.get('category', '')}")
-                    print(f"    {Fore.WHITE}{issue.get('description', '')}")
-                    print(f"    {Fore.GREEN}Recommendation: {issue.get('recommendation', '')}")
-
-    # ------------------------------------------------------------------ #
-    #  Optimization plan display
-    # ------------------------------------------------------------------ #
-    def display_optimization_plan(self, data: Dict) -> bool:
-        self.print_section("OPTIMIZATION PLAN")
-
-        plan = data.get('plan', [])
-        if not plan:
-            self.print_success("Your system appears to be optimized!")
-            return False
-
-        if HAS_RICH:
-            tbl = Table(title="Available Optimizations", box=box.ROUNDED, border_style="cyan")
-            tbl.add_column("#", style="cyan", width=4)
-            tbl.add_column("Optimization", style="white")
-            tbl.add_column("Type", style="white")
-            tbl.add_column("Impact", style="green")
-            tbl.add_column("Risk", style="yellow")
-
-            for i, item in enumerate(plan, 1):
-                badge = "[green]AUTO[/green]" if item.get('auto_applicable') else "[yellow]MANUAL[/yellow]"
-                tbl.add_row(
-                    str(i),
-                    item['title'],
-                    badge,
-                    item['impact'],
-                    item['risk'],
-                )
-
-            self._console.print(tbl)
-
-            manual_recs = data.get('manual_recommendations', [])
-            if manual_recs:
-                self._console.print()
-                self._console.print("[white]Issues Requiring Manual Steps:[/white]")
-                for rec in manual_recs:
-                    self._console.print(f"\n  [yellow]{rec['issue']}[/yellow]")
-                    for step in rec['steps']:
-                        self._console.print(f"    [white]- {step}[/white]")
-        else:
-            print(f"\n  {Fore.WHITE}Available Optimizations:")
-            print(f"  {'-' * 55}")
-
-            for i, item in enumerate(plan, 1):
-                auto_badge = f"{Fore.GREEN}[AUTOMATIC]" if item.get('auto_applicable') else f"{Fore.YELLOW}[MANUAL]"
-                print(f"\n  {Fore.CYAN}{i}. {Fore.WHITE}{item['title']} {auto_badge}")
-                print(f"     {Fore.WHITE}{item['description']}")
-                print(f"     {Fore.GREEN}Impact: {item['impact']}")
-                print(f"     {Fore.YELLOW}Risk: {item['risk']}")
-
-            manual_recs = data.get('manual_recommendations', [])
-            if manual_recs:
-                print(f"\n  {Fore.WHITE}Issues Requiring Manual Steps:")
-                for rec in manual_recs:
-                    print(f"\n  {Fore.YELLOW}{rec['issue']}")
-                    for step in rec['steps']:
-                        print(f"    {Fore.WHITE}- {step}")
-
-        return True
-
-    # ------------------------------------------------------------------ #
-    #  Applied optimizations display
-    # ------------------------------------------------------------------ #
-    def display_optimizations_applied(self, results: List[Dict]) -> None:
-        self.print_section("APPLYING OPTIMIZATIONS")
-
-        success_count = 0
-        fail_count = 0
-        skip_count = 0
-
+    def display_apply_results(self, results: List[speed_optimizer.ApplyResult]) -> None:
         for result in results:
-            action = result.get('action', 'Unknown')
-            message = result.get('message', '')
-            success = result.get('success', False)
+            (self.print_success if result.success else self.print_danger)(f'{result.title}: {result.message}')
+        self._write_log(results)
 
-            if success:
-                success_count += 1
-                self.print_success(f"{action}: {message}")
-            elif action.startswith('fix_'):
-                skip_count += 1
-                if HAS_RICH:
-                    self._console.print(f"  [dim yellow][SKIP] {action}: {message}[/dim yellow]")
-                else:
-                    print(f"  {Fore.YELLOW}[SKIP] {action}: {message}")
+    def _write_log(self, results: List[speed_optimizer.ApplyResult]) -> None:
+        os.makedirs(LOG_DIR, exist_ok=True)
+        with open(os.path.join(LOG_DIR, 'changes.log'), 'a', encoding='utf-8') as f:
+            for result in results:
+                f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}  {'OK  ' if result.success else 'FAIL'}  "
+                        f'{result.title}: {result.message}\n')
+
+    # -- drivers ---------------------------------------------------------- #
+    def display_drivers(self, adapters: List[Dict[str, Any]]) -> None:
+        self.print_section(t('NETWORK DRIVERS'))
+        table = self._table(t('Adapter'), t('Version'), t('Date'),
+                            t('Provider'), t('State'))
+        for adapter in adapters:
+            up = adapter['status'] == 'Up'
+            table.add_row(adapter['description'], adapter['driver_version'] or '?', adapter['driver_date'] or '?',
+                          adapter['driver_provider'] or '?',
+                          Text(t('connected') if up else t('not connected'),
+                               'green' if up else 'grey50'))
+        self.console.print(table)
+
+    def display_driver_findings(self, findings: List[Finding]) -> None:
+        for finding in findings:
+            text = finding.title + (f' - {finding.detail}' if finding.detail else '')
+            self._mark(finding.severity, text)
+            if finding.fix:
+                self.console.print(Text(f'   {finding.fix}', 'green'))
+
+    # -- scans ------------------------------------------------------------ #
+    def display_network(self, data: Dict) -> None:
+        self.print_section(t('NETWORK INFORMATION'))
+        grid = Table.grid(padding=(0, 2))
+        grid.add_row('Wi-Fi', data.get('ssid') or t('not connected'))
+        signal = data.get('signal_strength')
+        if signal is not None:
+            style, label = _signal_style(signal)
+            grid.add_row(t('Signal'), Text(f'{signal} dBm ({label})', style))
+        grid.add_row(t('Local IP'), data.get('local_ip') or '?')
+        grid.add_row(t('Gateway'), data.get('gateway') or '?')
+        stats = data.get('stats') or {}
+        grid.add_row(t('Traffic'),
+                     f"↓ {self._format_bytes(stats.get('bytes_recv', 0))}   ↑ {self._format_bytes(stats.get('bytes_sent', 0))}")
+        self.console.print(grid)
+        table = self._table(t('Interface'), 'IP', t('Netmask'))
+        for name, info in (data.get('interfaces') or {}).items():
+            table.add_row(name, info['ip'], info['netmask'])
+        self.console.print(table)
+
+    def display_dns(self, data: Dict) -> None:
+        self.print_section('DNS')
+        table = self._table('IP', t('Provider'), t('Response'))
+        for dns in data.get('servers', []):
+            ms = dns.get('response_time')
+            table.add_row(dns['ip'], dns['provider'],
+                          Text(f'{ms} ms', _by_limit(ms, 30, 100)) if ms is not None
+                          else Text(t('no answer'), 'red'))
+        self.console.print(table)
+        for warning in data.get('warnings', []):
+            self.print_info(warning)
+
+    def display_performance(self, data: Dict) -> None:
+        self.print_section(t('PERFORMANCE'))
+        table = self._table(t('Target'), t('Average'), t('Min'), t('Max'))
+        for row in data.get('latency', []):
+            if row['avg_latency'] == -1:
+                table.add_row(row['target'], Text(t('unreachable'), 'red'), '-', '-')
             else:
-                fail_count += 1
-                self.print_warning(f"{action}: {message}")
+                table.add_row(row['target'], Text(f"{row['avg_latency']} ms", _by_limit(row['avg_latency'], 50, 100)),
+                              f"{row['min_latency']} ms", f"{row['max_latency']} ms")
+        self.console.print(table)
 
-        # Summary
-        if HAS_RICH:
-            self._console.print()
-            summary_lines = []
-            summary_lines.append(f"[green]Successful: {success_count}[/green]")
-            if fail_count > 0:
-                summary_lines.append(f"[red]Failed: {fail_count} (may require Administrator)[/red]")
-            if skip_count > 0:
-                summary_lines.append(f"[yellow]Skipped: {skip_count}[/yellow]")
-            self._console.print(Panel(
-                "\n".join(summary_lines),
-                title="Optimization Summary",
-                border_style="green" if fail_count == 0 else "yellow",
-                padding=(0, 2),
-            ))
-        else:
-            print(f"\n  {Fore.WHITE}--- Optimization Summary ---")
-            print(f"  {Fore.GREEN}Successful: {success_count}")
-            if fail_count > 0:
-                print(f"  {Fore.RED}Failed: {fail_count} (may require Administrator)")
-            if skip_count > 0:
-                print(f"  {Fore.YELLOW}Skipped: {skip_count}")
-            print()
+        unknown = t('unknown')
+        grid = Table.grid(padding=(0, 2))
+        jitter = data['jitter']['jitter']
+        grid.add_row(t('Jitter'),
+                     Text(f'{jitter} ms', _by_limit(jitter, 10, 30)) if jitter != -1 else unknown)
+        loss = data['packet_loss']
+        grid.add_row(t('Packet loss'),
+                     Text(t('{value}%', value=loss['loss_percentage']) + f" ({loss['received']}/{loss['sent']})",
+                          _by_limit(loss['loss_percentage'], 0, 2)))
+        speed = data.get('bandwidth')
+        for label, key in ((t('Download'), 'download_speed_mbps'),
+                           (t('Upload'), 'upload_speed_mbps')):
+            if speed:
+                grid.add_row(label, f'{speed[key]} Mbps' if speed.get(key) else unknown)
+        self.console.print(grid)
 
-        # Write log file
-        self._write_optimization_log(results, success_count, fail_count, skip_count)
+    def display_ports(self, data: Dict) -> None:
+        self.print_section(t('PORT SCAN ({target})', target=data['target']))
+        if not data.get('open_ports'):
+            self.print_success(t('None of the scanned ports are open'))
+            return
+        table = self._table('Port', t('Service'), 'Risk')
+        for port in data['open_ports']:
+            table.add_row(str(port['port']), port['service'],
+                          Text(port['risk_level'].upper(), _RISK_STYLES.get(port['risk_level'], '')))
+        self.console.print(table)
+        for port in data.get('dangerous_ports', []):
+            self.print_danger(f"{port['port']} ({port['service']}): {port['description']}")
 
-    # ------------------------------------------------------------------ #
-    #  Optimization log writer
-    # ------------------------------------------------------------------ #
-    def _write_optimization_log(self, results: List[Dict],
-                                success_count: int, fail_count: int,
-                                skip_count: int) -> None:
-        """Write optimization results to a timestamped log file."""
-        try:
-            log_dir = os.path.join(os.path.dirname(os.path.dirname(
-                os.path.dirname(os.path.abspath(__file__)))), 'logs')
-            os.makedirs(log_dir, exist_ok=True)
+    def display_security(self, data: Dict) -> None:
+        self.print_section(t('SECURITY'))
+        score = data['score']
+        style = 'green' if score >= 80 else ('yellow' if score >= 60 else 'red')
+        self.console.print(Text.assemble((f' {score}/100  ', f'bold {style}'), _bar(score / 100, style)))
+        for issue in data['issues']:
+            risk = issue['risk_level'].lower()
+            body = Text(issue['description'], 'grey70')
+            body.append('\n' + t('Fix: '), 'bold green').append(issue['recommendation'], 'green')
+            self.console.print(Panel(body, title=f"[{_RISK_STYLES[risk]}]{escape(issue['title'])}[/]",
+                                     title_align='left', border_style=_RISK_STYLES[risk], padding=(0, 2)))
+        if not data['issues']:
+            self.print_success(t('No issues found'))
 
-            timestamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S')
-            log_path = os.path.join(log_dir, f'optimization_{timestamp}.log')
+    def display_local_security(self, data: Dict) -> None:
+        self.print_section(t('THIS PC'))
+        for alert in data['arp_alerts']:
+            self.print_danger(alert['description'])
+        if data['arp_entries'] and not data['arp_alerts']:
+            self.print_success(t('No sign of ARP spoofing'))
+        for issue in data['hardening']:
+            severity = {'SECURE': OK, 'WARNING': INFO}.get(issue['status'], WARNING)
+            self._mark(severity, f"{t(issue['check_name'])}: {issue['description']}")
+            if severity == WARNING:
+                self.console.print(Text(f"   {issue['recommendation']}", 'green'))
+        for connection in data['suspicious']:
+            self.print_warning(f"{connection['reason']} ({connection['remote_address']}:{connection['remote_port']})")
+        if data['connections'] and not data['suspicious']:
+            self.print_success(t('{count} connections checked, no suspicious program', count=data['connections']))
 
-            with open(log_path, 'w', encoding='utf-8') as f:
-                f.write(f"Wif-G v2.0 - Optimization Log\n")
-                f.write(f"Date: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
-                f.write(f"{'=' * 60}\n\n")
+    def display_optimization_plan(self, data: Dict) -> bool:
+        """Plan of the generic optimizer, used outside Windows."""
+        self.print_section(t('OPTIMIZATION PLAN'))
+        table = self._table('#', t('Optimization'), t('Impact'), 'Risk')
+        for number, item in enumerate(data.get('plan', []), 1):
+            table.add_row(str(number), item['title'], item['impact'], item['risk'])
+        self.console.print(table)
+        for rec in data.get('manual_recommendations', []):
+            self.print_warning(rec['issue'])
+            for step in rec['steps']:
+                self.console.print(Text(f'   - {step}'))
+        return any(item['auto_applicable'] for item in data.get('plan', []))
 
-                f.write(f"SUMMARY\n")
-                f.write(f"{'-' * 40}\n")
-                f.write(f"  Total operations: {len(results)}\n")
-                f.write(f"  Successful:       {success_count}\n")
-                f.write(f"  Failed:           {fail_count}\n")
-                f.write(f"  Skipped:          {skip_count}\n\n")
-
-                f.write(f"DETAILED RESULTS\n")
-                f.write(f"{'=' * 60}\n\n")
-
-                for i, result in enumerate(results, 1):
-                    action = result.get('action', 'Unknown')
-                    success = result.get('success', False)
-                    message = result.get('message', '')
-                    requires_restart = result.get('requires_restart', False)
-
-                    if success:
-                        status = 'SUCCESS'
-                    elif action.startswith('fix_'):
-                        status = 'SKIPPED'
-                    else:
-                        status = 'FAILED'
-
-                    f.write(f"[{i}] {action}\n")
-                    f.write(f"    Status:  {status}\n")
-                    f.write(f"    Message: {message}\n")
-                    if requires_restart:
-                        f.write(f"    Note:    Requires system restart\n")
-                    f.write(f"\n")
-
-                if fail_count > 0:
-                    f.write(f"TROUBLESHOOTING\n")
-                    f.write(f"{'=' * 60}\n")
-                    f.write(f"  Some optimizations failed. To fix:\n")
-                    f.write(f"  1. Run the program as Administrator\n")
-                    f.write(f"     Right-click CMD/Terminal -> Run as Administrator\n")
-                    f.write(f"  2. Re-run: python main.py\n")
-                    f.write(f"  3. For TCP/MTU changes, admin rights are required\n\n")
-
-            if HAS_RICH:
-                self._console.print(f"  [dim]Log saved: {log_path}[/dim]")
-            else:
-                print(f"  {Fore.WHITE}Log saved: {log_path}")
-
-        except (OSError, PermissionError) as e:
-            logger.debug("Could not write optimization log: %s", e)
-
-    # ------------------------------------------------------------------ #
-    #  Comparison display
-    # ------------------------------------------------------------------ #
-    def display_comparison(self, comparison: Dict) -> None:
+    # -- history ---------------------------------------------------------- #
+    def display_comparison(self, comparison: Optional[Dict]) -> None:
+        self.print_section(t('COMPARISON WITH PREVIOUS SCAN'))
         if not comparison or not comparison.get('has_previous'):
+            self.print_info(t('No saved scan to compare with'))
             return
+        delta = comparison['delta']
+        change = delta['score_change']
+        self._mark(OK if change >= 0 else WARNING, t('Score change: {change:+d}', change=change))
+        if delta['new_open_ports']:
+            self.print_warning(t('New open ports: ')
+                               + ', '.join(map(str, delta['new_open_ports'])))
+        if delta['newly_closed_ports']:
+            self.print_success(t('Closed ports: ')
+                               + ', '.join(map(str, delta['newly_closed_ports'])))
+        self.print_info(t('Previous scan: ') + delta['previous_timestamp'][:16].replace('T', ' '))
 
-        delta = comparison.get('delta', {})
-        self.print_section("COMPARISON WITH PREVIOUS SCAN")
-
-        score_change = delta.get('score_change', 0)
-        direction = delta.get('score_direction', 'unchanged')
-
-        if HAS_RICH:
-            lines = []
-            if direction == 'improved':
-                lines.append(f"[green]Score: +{score_change} points (IMPROVED)[/green]")
-            elif direction == 'declined':
-                lines.append(f"[red]Score: {score_change} points (DECLINED)[/red]")
-            else:
-                lines.append("[white]Score: Unchanged[/white]")
-
-            issues_change = delta.get('issues_change', 0)
-            if issues_change > 0:
-                lines.append(f"[red]New issues: +{issues_change}[/red]")
-            elif issues_change < 0:
-                lines.append(f"[green]Resolved issues: {abs(issues_change)}[/green]")
-
-            new_ports = delta.get('new_open_ports', [])
-            if new_ports:
-                lines.append(f"[red]New open ports: {new_ports}[/red]")
-
-            closed_ports = delta.get('newly_closed_ports', [])
-            if closed_ports:
-                lines.append(f"[green]Newly closed ports: {closed_ports}[/green]")
-
-            lines.append(f"[white]Previous scan: {delta.get('previous_timestamp', 'N/A')}[/white]")
-
-            self._console.print(Panel("\n".join(lines), border_style="cyan"))
-        else:
-            if direction == 'improved':
-                print(f"  {Fore.GREEN}Score: +{score_change} points (IMPROVED)")
-            elif direction == 'declined':
-                print(f"  {Fore.RED}Score: {score_change} points (DECLINED)")
-            else:
-                print(f"  {Fore.WHITE}Score: Unchanged")
-
-            issues_change = delta.get('issues_change', 0)
-            if issues_change > 0:
-                print(f"  {Fore.RED}New issues: +{issues_change}")
-            elif issues_change < 0:
-                print(f"  {Fore.GREEN}Resolved issues: {abs(issues_change)}")
-
-            new_ports = delta.get('new_open_ports', [])
-            if new_ports:
-                print(f"  {Fore.RED}New open ports: {new_ports}")
-
-            closed_ports = delta.get('newly_closed_ports', [])
-            if closed_ports:
-                print(f"  {Fore.GREEN}Newly closed ports: {closed_ports}")
-
-            print(f"  {Fore.WHITE}Previous scan: {delta.get('previous_timestamp', 'N/A')}")
-
-    # ------------------------------------------------------------------ #
-    #  History display
-    # ------------------------------------------------------------------ #
     def display_history(self, scans: List[Dict]) -> None:
-        self.print_section("SCAN HISTORY")
-
+        self.print_section(t('SCAN HISTORY'))
         if not scans:
-            self.print_info("No scans", "No previous scans found")
+            self.print_info(t('No saved scans'))
             return
-
-        if HAS_RICH:
-            tbl = Table(title="Scan History", box=box.ROUNDED, border_style="cyan")
-            tbl.add_column("ID", style="cyan")
-            tbl.add_column("Timestamp", style="white")
-            tbl.add_column("Score", style="white")
-            tbl.add_column("Issues", style="yellow")
-
-            for scan in scans:
-                score = scan.get('security_score', 'N/A')
-                if isinstance(score, int) and score >= 80:
-                    score_str = f"[green]{score}[/green]"
-                elif isinstance(score, int) and score >= 60:
-                    score_str = f"[yellow]{score}[/yellow]"
-                else:
-                    score_str = f"[red]{score}[/red]"
-
-                tbl.add_row(
-                    str(scan['id']),
-                    scan['timestamp'],
-                    score_str,
-                    str(scan.get('total_issues', 'N/A')),
-                )
-
-            self._console.print(tbl)
-        else:
-            print(f"\n  {Fore.WHITE}{'ID':<6} {'Timestamp':<25} {'Score':<8} {'Issues':<8}")
-            print(f"  {'-' * 50}")
-
-            for scan in scans:
-                score = scan.get('security_score', 'N/A')
-                score_color = Fore.GREEN if isinstance(score, int) and score >= 80 else (
-                    Fore.YELLOW if isinstance(score, int) and score >= 60 else Fore.RED
-                )
-                print(f"  {Fore.CYAN}{scan['id']:<6} {Fore.WHITE}{scan['timestamp']:<25} {score_color}{score:<8} {Fore.YELLOW}{scan.get('total_issues', 'N/A')}")
+        table = self._table('ID', t('Date'), t('Score'), t('Issues'))
+        for scan in scans:
+            score, issues = scan['security_score'], scan['total_issues']
+            table.add_row(str(scan['id']), scan['timestamp'][:16].replace('T', ' '),
+                          '-' if score is None else str(score), '-' if issues is None else str(issues))
+        self.console.print(table)
