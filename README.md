@@ -5,10 +5,10 @@
 </p>
 
 <p align="center">
-  <picture>
+  <a href="https://u-c4n.github.io/Wif-G/"><picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.webp">
     <img src="docs/images/hero-light.webp" width="100%" alt="Animation: packets travel from a PC over Wi-Fi, router, provider and DNS to the web. When the Wi-Fi breaks, the packets fall and Wif-G reports a weak Wi-Fi signal. When DNS breaks, it names the DNS server.">
-  </picture>
+  </picture></a>
 </p>
 
 <p align="center">
@@ -18,7 +18,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1667d9" alt="MIT license"></a>
 </p>
 
-The picture is a [three.js](https://threejs.org) scene. Clone the repository and open `docs/index.html` in a browser to break the parts yourself.
+The picture is a [three.js](https://threejs.org) scene. [Open the live version](https://u-c4n.github.io/Wif-G/) to break the parts yourself.
 
 ## Start
 
